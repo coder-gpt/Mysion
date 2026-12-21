@@ -55,19 +55,28 @@ jobs:
       - name: Decode signing key
         env:
           BASE64_KEY: ${{ secrets.BASE64_KEY }}
+          BASE64_KEY_PASSWORD: ${{ secrets.BASE64_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          if [ -n "$BASE64_KEY" ]; then
-            echo "$BASE64_KEY" | base64 -d > "$RUNNER_TEMP/mysion.jks"
-            echo "KEYSTORE_FILE=$RUNNER_TEMP/mysion.jks" >> "$GITHUB_ENV"
-          else
+          if [ -z "$BASE64_KEY" ]; then
             echo "::warning::BASE64_KEY secret not set - signing with the debug key"
+            exit 0
           fi
+          # tolerate line breaks / spaces pasted into the secrets
+          printf '%s' "$BASE64_KEY" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/mysion.jks"
+          PW="$(printf '%s' "$BASE64_KEY_PASSWORD" | tr -d '[:space:]')"
+          ALIAS="${KEY_ALIAS:-mysion}"
+          if ! keytool -list -keystore "$RUNNER_TEMP/mysion.jks" -storepass "$PW" -alias "$ALIAS" > /dev/null 2>&1; then
+            echo "::error::Cannot open the keystore. Check that BASE64_KEY_PASSWORD matches the keystore password and that the alias is '$ALIAS' (set a KEY_ALIAS secret if different)."
+            keytool -list -keystore "$RUNNER_TEMP/mysion.jks" -storepass "$PW" 2>&1 | head -5 || true
+            exit 1
+          fi
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/mysion.jks" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
 
       - name: Build APK
         working-directory: android
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.BASE64_KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: gradle assembleRelease --no-daemon
 
       - uses: actions/upload-artifact@v4
