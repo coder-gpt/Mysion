@@ -49,8 +49,24 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      # Signing key: repo secrets BASE64_KEY (base64 of your .jks keystore) and
+      # BASE64_KEY_PASSWORD (its password). Optional secret KEY_ALIAS (default: mysion).
+      - name: Decode signing key
+        env:
+          BASE64_KEY: ${{ secrets.BASE64_KEY }}
+        run: |
+          if [ -n "$BASE64_KEY" ]; then
+            echo "$BASE64_KEY" | base64 -d > "$RUNNER_TEMP/mysion.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/mysion.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::BASE64_KEY secret not set - signing with the debug key"
+          fi
+
       - name: Build APK
         working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.BASE64_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: gradle assembleRelease --no-daemon
 
       - uses: actions/upload-artifact@v4

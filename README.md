@@ -11,9 +11,22 @@ The Cloudflare keys are **not** entered in the app. They are compiled in at buil
 1. In this repo: **Settings -> Secrets and variables -> Actions -> New repository secret**, then add:
    - `CLOUDFLARE_ACCOUNT_ID` - Cloudflare dashboard -> AI -> Workers AI (right sidebar)
    - `CLOUDFLARE_API_TOKEN` - an API token with the **Workers AI** permission
+   - `BASE64_KEY` - your signing keystore, base64-encoded (see below)
+   - `BASE64_KEY_PASSWORD` - the keystore password (used for the store and the key)
+   - `KEY_ALIAS` - optional, defaults to `mysion`
 2. Go to **Actions -> Build Android APK -> Run workflow** (it also runs on every push to `main`).
 3. When it finishes, download the **Mysion-apk** artifact, unzip it, and install the `.apk` on your phone
    (allow "install unknown apps" when prompted).
+
+### Create the signing key (once)
+
+```bash
+keytool -genkeypair -v -keystore mysion.jks -alias mysion -keyalg RSA -keysize 2048 -validity 10000 \
+  -storepass YOUR_PASSWORD -keypass YOUR_PASSWORD -dname "CN=Mysion"
+base64 -w0 mysion.jks      # paste the output into the BASE64_KEY secret (macOS: base64 -i mysion.jks)
+```
+
+Keep `mysion.jks` and the password safe and never commit them: updates must be signed with the same key.
 
 If you change a secret, re-run the workflow so the new value is compiled in.
 
@@ -44,5 +57,5 @@ cargo run
 Edit `MODELS` in `src/api.rs` to change the model list.
 
 ## Notes
-- Release APKs are signed with the debug key so they install straight from CI. Use your own keystore before publishing to Google Play.
+- If `BASE64_KEY` isn't set, the APK falls back to the debug key (still installable, not for Google Play).
 - The "Copy" buttons are hidden on Android (egui has no clipboard there yet).
