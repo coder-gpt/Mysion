@@ -17,10 +17,12 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install NDK
-        run: sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0"
+      # The runner image already ships the Android SDK + NDK (ANDROID_HOME / ANDROID_NDK_HOME).
+      - name: Prepare Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          echo "Using NDK at $ANDROID_NDK_HOME"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,7 +38,6 @@ jobs:
       #   CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN
       - name: Build Rust library
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: >
