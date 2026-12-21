@@ -1,0 +1,30 @@
+//! Mysion - AI chat app (egui). The same code runs on desktop and Android.
+mod api;
+mod app;
+mod markdown;
+mod store;
+mod theme;
+
+pub fn run(options: eframe::NativeOptions) -> eframe::Result {
+    eframe::run_native(
+        "Mysion",
+        options,
+        Box::new(|cc| Ok(Box::new(app::MysionApp::new(cc)))),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+fn android_main(app: android_activity::AndroidApp) {
+    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info));
+    if let Some(dir) = app.internal_data_path() {
+        store::set_dir(dir);
+    }
+    let options = eframe::NativeOptions {
+        android_app: Some(app),
+        ..Default::default()
+    };
+    if let Err(e) = run(options) {
+        log::error!("Mysion exited with error: {e}");
+    }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "mysion"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+description = "Mysion - an AI chat app in Rust (egui) for Android and desktop, powered by Cloudflare Workers AI"
+
+[lib]
+name = "mysion"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "mysion-desktop"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# rustls with the `ring` provider (aws-lc is painful to cross-compile for Android)
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+log = "0.4"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+env_logger = "0.11"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "android-game-activity"] }
+android-activity = { version = "0.6", features = ["game-activity"] }
+android_logger = "0.14"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

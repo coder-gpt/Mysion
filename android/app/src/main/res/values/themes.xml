@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/mysion_bg</item>
+        <item name="android:statusBarColor">@color/mysion_bg</item>
+        <item name="android:navigationBarColor">@color/mysion_bg</item>
+    </style>
+    <color name="mysion_bg">#0A0A0B</color>
+    <color name="mysion_icon_bg">#0A0A0B</color>
+</resources>
