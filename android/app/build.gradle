@@ -43,6 +43,8 @@ android {
 }
 
 dependencies {
+    // Align all Kotlin stdlib artifacts (avoids duplicate-class errors from transitive deps).
+    implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
     implementation 'androidx.appcompat:appcompat:1.7.0'
     // Do NOT enable prefab: android-activity ships its own native glue.
     implementation 'androidx.games:games-activity:4.4.0'
