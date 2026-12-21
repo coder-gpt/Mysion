@@ -63,7 +63,9 @@ jobs:
             exit 0
           fi
           # tolerate line breaks / spaces pasted into the secrets
+          B64LEN=$(printf '%s' "$BASE64_KEY" | tr -d '[:space:]' | wc -c)
           printf '%s' "$BASE64_KEY" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/mysion.jks"
+          echo "BASE64_KEY length: $B64LEN chars; decoded keystore: $(wc -c < "$RUNNER_TEMP/mysion.jks") bytes"
           PW="$(printf '%s' "$BASE64_KEY_PASSWORD" | tr -d '[:space:]')"
           ALIAS="${KEY_ALIAS:-mysion}"
           if ! keytool -list -keystore "$RUNNER_TEMP/mysion.jks" -storepass "$PW" -alias "$ALIAS" > /dev/null 2>&1; then
