@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mysion docs</title><link rel="stylesheet" href="style.css">
+</head><body><div class="wrap">
+<header class="top"><a class="brand" href="./"><span class="mark"></span>Mysion</a><nav><a href="./">Download</a><a href="https://github.com/coder-gpt/Mysion">GitHub</a></nav></header>
+<h1>Documentation</h1>
+
+<h2>Using Mysion</h2>
+<h3>Accounts</h3>
+<p>Create an account with an email and password. Each time you sign in, Mysion emails a 6-digit code (valid for 10 minutes, 5 tries) and you type it into the app. Or tap <b>Continue as guest</b>.</p>
+<p class="note">Accounts live only on your phone. There is no server and therefore <b>no password reset</b>. Each account has its own chats, memories and usage limits.</p>
+
+<h3>The + button</h3>
+<ul>
+<li><b>Photos, videos &amp; files</b>: attach up to 6 items. Mysion reads images, sees 4 frames from a video (no audio) and reads documents (PDF, Word, text, code).</li>
+<li><b>Create image</b>: describe a picture. Attach a picture first and the text becomes an edit instruction. You can also just ask in a normal chat ("draw a corgi on a skateboard").</li>
+<li><b>Memory</b>: see and delete what Mysion remembers.</li>
+</ul>
+
+<h3>Memory</h3>
+<p>Mysion saves durable facts on its own (your name, projects, preferences). Say "remember that..." to save something explicitly or "forget..." to remove it. Saved memories are used in later chats. Open <b>Memory</b> to review or delete them.</p>
+
+<h3>Code blocks</h3>
+<p>Every code block has a <b>Copy</b> button. Replies also have a copy button underneath.</p>
+
+<h3>Limits (per account, per calendar month, UTC)</h3>
+<table><tr><th>Messages</th><td>300</td></tr><tr><th>Image generations / edits</th><td>20 (given back if a job fails)</td></tr><tr><th>Memories</th><td>200</td></tr></table>
+
+<h2>Updates</h2>
+<p>When Mysion starts it reads <code>version/android</code> on this site. If the number differs from the installed version, a bar with an <b>Update</b> button appears. Tapping it downloads <code>assets/mysion-universal-arm.apk</code> and opens Android's installer. The first time, Android asks you to allow Mysion to install apps. Updates keep your data because every build is signed with the same key.</p>
+<p>The latest version number is always at <a href="version/android">version/android</a> and the app file at <a href="assets/mysion-universal-arm.apk">assets/mysion-universal-arm.apk</a>.</p>
+
+<h2>Setting up your own build</h2>
+<p>Fork <a href="https://github.com/coder-gpt/Mysion">the repo</a>, then add these under <b>Settings &rarr; Secrets and variables &rarr; Actions</b>. Every push to <code>main</code> builds, signs and publishes the app and this site.</p>
+<table>
+<tr><th>Secret</th><th>What it is</th></tr>
+<tr><td><code>CLOUDFLARE_ACCOUNT_ID</code></td><td>Your Cloudflare account ID (Workers AI).</td></tr>
+<tr><td><code>CLOUDFLARE_API_TOKEN</code></td><td>API token with Workers AI access.</td></tr>
+<tr><td><code>BASE64_KEY</code></td><td>Your signing keystore, base64 encoded.</td></tr>
+<tr><td><code>BASE64_KEY_PASSWORD</code></td><td>The keystore password.</td></tr>
+<tr><td><code>BREVO_API_KEY</code></td><td>Brevo API key, used to email sign-in codes.</td></tr>
+<tr><td><code>BREVO_SENDER</code></td><td>The sender address you verified in Brevo.</td></tr>
+</table>
+<p>Also turn on <b>Settings &rarr; Pages &rarr; Source: GitHub Actions</b> so the site and updates publish.</p>
+
+<h3>Email codes with Brevo (free, no domain needed)</h3>
+<ol>
+<li>Create an account at <a href="https://www.brevo.com">brevo.com</a> (300 emails per day free).</li>
+<li><b>Senders, domains &amp; dedicated IPs &rarr; Senders &rarr; Add a sender</b>. Use an email you own and click the verification link Brevo sends.</li>
+<li><b>SMTP &amp; API &rarr; API keys &rarr; Generate a new API key</b>.</li>
+<li>Add the key as <code>BREVO_API_KEY</code> and the sender address as <code>BREVO_SENDER</code>. Re-run the workflow.</li>
+</ol>
+<div class="note">The keys are compiled into the app so it can send mail and call Cloudflare without a server. Anyone who unpacks the APK can extract them, so use keys you can rotate, keep the Cloudflare token limited to Workers AI, and watch your Brevo quota. Codes sometimes land in spam.</div>
+
+<h2>Troubleshooting</h2>
+<table>
+<tr><th>"Email codes aren't set up"</th><td>The two Brevo secrets are missing from the build.</td></tr>
+<tr><td><b>No email arrives</b></td><td>Check spam. Confirm the sender is verified in Brevo.</td></tr>
+<tr><td><b>Image editing fails with 402</b></td><td>Editing uses a partner model that needs prepaid credits (Cloudflare dashboard &rarr; AI Gateway). Normal image creation does not.</td></tr>
+<tr><td><b>Update says "Allow Mysion to install apps"</b></td><td>Turn on <i>Allow from this source</i> on the settings page that opens, then tap Update again.</td></tr>
+<tr><td><b>Update won't install</b></td><td>Android refuses updates signed with a different key. Always build with the same <code>BASE64_KEY</code>.</td></tr>
+</table>
+<footer>Mysion &middot; <a href="./">Download</a> &middot; <a href="https://github.com/coder-gpt/Mysion">Source</a></footer>
+</div></body></html>

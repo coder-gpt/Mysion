@@ -34,23 +34,31 @@ If you change a secret, re-run the workflow so the new value is compiled in.
 > and rotate it if it leaks. For a public release, put a small Worker in front of Workers AI instead and ship
 > only its URL.
 
-## Google sign-in (optional)
+## Email codes (sign-in)
 
-Without this the login screen still works with **Continue as guest**.
+Sign-up and sign-in email a 6-digit code through [Brevo](https://www.brevo.com) (free, no domain needed):
 
-1. Google Cloud Console -> create a project -> *APIs & Services -> OAuth consent screen* (External, add yourself as a test user).
-2. *Credentials -> Create OAuth client ID -> **Web application*** -> copy its Client ID.
-3. *Credentials -> Create OAuth client ID -> **Android***: package `dev.mysion.app`, SHA-1 of your signing key:
-   `keytool -list -v -keystore ~/mysion.jks -alias mysion` (use the SHA-1 line).
-4. Add a GitHub secret **`GOOGLE_CLIENT_ID`** with the *Web* client ID and re-run the workflow.
+1. Create a Brevo account, then *Senders -> Add a sender* (an email you own) and click the verification link.
+2. *SMTP & API -> API keys -> Generate*.
+3. Add GitHub secrets **`BREVO_API_KEY`** (the key) and **`BREVO_SENDER`** (the verified sender address), then re-run the workflow.
 
-Accounts only separate chats and memories per Google account on the device; nothing is synced to a server.
+Without them the app still works as a guest. Accounts are stored only on the phone (no password reset).
+
+## Website and automatic updates
+
+Every push to `main` builds the app and publishes a GitHub Pages site (`site/`) with:
+
+- `/` download page and `/docs.html`
+- `/version/android` - the current version number (`0.3.<run number>`)
+- `/assets/mysion-universal-arm.apk` - the signed app
+
+Turn it on once: **Settings -> Pages -> Source: GitHub Actions**. The app checks `version/android` when it starts; if it differs from the installed version it shows an **Update** bar that downloads the APK and opens the Android installer. Updates only install over the same signing key.
 
 ## Features
 
 - Attach photos, videos and files with the **+** button. The AI reads images and files, sees 4 frames of a video, and can edit pictures.
 - Memory: the AI saves/forgets/recalls facts itself; manage them under **Memory**.
-- Image generation (20/month) and video generation (5/month); counted on the device, refunded if a job fails.
+- Image generation (20/month, counted on the device, refunded if a job fails). Code blocks have a Copy button.
 
 ## Develop on desktop
 

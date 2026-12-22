@@ -1,5 +1,10 @@
 name: Build Android APK
 
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
 on:
   push:
     branches: [main]
@@ -9,6 +14,10 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    env:
+      # Shown in the app and published at <site>/version/android. The app updates itself when they differ.
+      APP_VERSION: 0.3.${{ github.run_number }}
+      APP_VERSION_CODE: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
 
@@ -26,7 +35,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
       - uses: Swatinem/rust-cache@v2
 
@@ -40,9 +49,12 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          BREVO_SENDER: ${{ secrets.BREVO_SENDER }}
+          MYSION_VERSION: ${{ env.APP_VERSION }}
         run: >
           cargo ndk
-          -t arm64-v8a -t armeabi-v7a -t x86_64
+          -t arm64-v8a -t armeabi-v7a
           -o android/app/src/main/jniLibs
           build --release --lib
 
@@ -77,14 +89,36 @@ jobs:
           echo "KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
           echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
 
-      # Optional: GOOGLE_CLIENT_ID = the *Web application* OAuth client ID (enables Google sign-in).
       - name: Build APK
         working-directory: android
-        env:
-          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
         run: gradle assembleRelease --no-daemon
+
+      # Publish the website, the version file and the APK on GitHub Pages (also what the app updates from).
+      - name: Assemble site
+        run: |
+          mkdir -p _site/assets _site/version
+          cp -r site/. _site/
+          cp android/app/build/outputs/apk/release/*.apk _site/assets/mysion-universal-arm.apk
+          printf '%s' "$APP_VERSION" > _site/version/android
+          ls -l _site _site/assets _site/version
 
       - uses: actions/upload-artifact@v4
         with:
           name: Mysion-apk
-          path: android/app/build/outputs/apk/release/*.apk
+          path: _site/assets/mysion-universal-arm.apk
+
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with:
+          path: _site
+
+  deploy:
+    needs: apk
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,9 +1,9 @@
-//! Things only the Android shell (MainActivity.java) can do - Google sign-in, the file picker, the
+//! Things only the Android shell (MainActivity.java) can do - the file picker, the
 //! keyboard height, opening media - behind plain functions. On desktop they are harmless no-ops.
 use std::sync::OnceLock;
 
 use jni::{
-    objects::{JObject, JString, JValue, JValueOwned},
+    objects::{JObject, JValue},
     JNIEnv, JavaVM,
 };
 use serde::Deserialize;
@@ -43,30 +43,9 @@ fn with_activity<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result
     r.ok()
 }
 
-fn string_of(env: &mut JNIEnv, v: JValueOwned) -> jni::errors::Result<Option<String>> {
-    let obj = v.l()?;
-    if obj.is_null() {
-        return Ok(None);
-    }
-    let s: String = env.get_string(&JString::from(obj))?.into();
-    Ok(Some(s))
-}
-
 /// Height of the on-screen keyboard in physical pixels (0 when hidden).
 pub fn ime_height_px() -> f32 {
     with_activity(|env, a| env.call_method(a, "getImeHeight", "()I", &[])?.i()).unwrap_or(0).max(0) as f32
-}
-
-pub fn google_configured() -> bool {
-    with_activity(|env, a| env.call_method(a, "isGoogleConfigured", "()Z", &[])?.z()).unwrap_or(false)
-}
-
-pub fn start_google_sign_in() {
-    let _ = with_activity(|env, a| env.call_method(a, "startGoogleSignIn", "()V", &[])?.v());
-}
-
-pub fn sign_out() {
-    let _ = with_activity(|env, a| env.call_method(a, "signOut", "()V", &[])?.v());
 }
 
 /// Open the system file picker (photos, videos, documents).
@@ -98,17 +77,6 @@ pub fn save_to_gallery(path: &str, mime: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Make a preview picture for a video file; returns the picture's path.
-pub fn video_thumb(path: &str) -> Option<String> {
-    with_activity(|env, a| {
-        let p = env.new_string(path)?;
-        let r = env.call_method(a, "videoThumb", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&p)])?;
-        string_of(env, r)
-    })
-    .flatten()
-    .filter(|s| !s.is_empty())
-}
-
 /// Files the Java picker has finished importing (each is a small JSON file in `inbox/`).
 pub fn take_inbox() -> Vec<Picked> {
     let dir = store::dir().join("inbox");
@@ -127,10 +95,23 @@ pub fn take_inbox() -> Vec<Picked> {
     out
 }
 
-/// Why Google sign-in failed (written by the Java side), if it did.
-pub fn take_signin_error() -> Option<String> {
-    let f = store::dir().join("signin_error.txt");
-    let s = std::fs::read_to_string(&f).ok()?;
-    let _ = std::fs::remove_file(f);
-    Some(s.trim().to_owned()).filter(|s| !s.is_empty())
+/// Put text on the system clipboard. Falls back to egui's clipboard on desktop.
+pub fn copy_text(ctx: &eframe::egui::Context, text: &str) {
+    let done = with_activity(|env, a| {
+        let t = env.new_string(text)?;
+        env.call_method(a, "copyText", "(Ljava/lang/String;)V", &[JValue::Object(&t)])?.v()
+    });
+    if done.is_none() {
+        ctx.copy_text(text.to_owned());
+    }
+}
+
+/// Start installing a downloaded APK. Returns false if the user first has to allow installs
+/// from Mysion (Android then opens that settings page).
+pub fn install_apk(path: &str) -> bool {
+    with_activity(|env, a| {
+        let p = env.new_string(path)?;
+        env.call_method(a, "installApk", "(Ljava/lang/String;)Z", &[JValue::Object(&p)])?.z()
+    })
+    .unwrap_or(false)
 }

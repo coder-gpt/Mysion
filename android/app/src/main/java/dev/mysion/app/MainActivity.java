@@ -21,24 +21,12 @@ import android.view.Window;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
-import androidx.credentials.ClearCredentialStateRequest;
-import androidx.credentials.Credential;
-import androidx.credentials.CredentialManager;
-import androidx.credentials.CredentialManagerCallback;
-import androidx.credentials.CustomCredential;
-import androidx.credentials.GetCredentialRequest;
-import androidx.credentials.GetCredentialResponse;
-import androidx.credentials.exceptions.ClearCredentialException;
-import androidx.credentials.exceptions.GetCredentialException;
 
-import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption;
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
 import com.google.androidgamesdk.GameActivity;
 
 import org.json.JSONObject;
@@ -112,89 +100,41 @@ public class MainActivity extends GameActivity {
     }
 
     // ------------------------------------------------------------------------------------------
-    // Google sign-in
+    // Clipboard and app updates
     // ------------------------------------------------------------------------------------------
 
-    public boolean isGoogleConfigured() {
-        return !BuildConfig.GOOGLE_CLIENT_ID.isEmpty();
+    public void copyText(String text) {
+        runOnUiThread(() -> {
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Mysion", text));
+            }
+        });
     }
 
-    private void signinError(String msg) {
-        try (OutputStream o = new FileOutputStream(new File(getFilesDir(), "signin_error.txt"))) {
-            o.write(msg.getBytes("UTF-8"));
-        } catch (Exception ignored) {
+    /**
+     * Hand a downloaded APK to the system installer. Returns false when the user first has to
+     * allow installs from Mysion (the settings page is opened for them).
+     */
+    public boolean installApk(String path) {
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                Intent s = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                s.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(s);
+                return false;
+            }
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".files", new File(path));
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            return true;
+        } catch (Exception e) {
+            return false;
         }
-    }
-
-    public void startGoogleSignIn() {
-        runOnUiThread(() -> {
-            if (!isGoogleConfigured()) {
-                signinError("Google sign-in isn't set up in this build (missing GOOGLE_CLIENT_ID).");
-                return;
-            }
-            try {
-                CredentialManager cm = CredentialManager.create(this);
-                GetSignInWithGoogleOption option =
-                        new GetSignInWithGoogleOption.Builder(BuildConfig.GOOGLE_CLIENT_ID).build();
-                GetCredentialRequest request = new GetCredentialRequest.Builder().addCredentialOption(option).build();
-                cm.getCredentialAsync(this, request, null, ContextCompat.getMainExecutor(this),
-                        new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
-                            @Override
-                            public void onResult(GetCredentialResponse result) {
-                                Credential cred = result.getCredential();
-                                if (cred instanceof CustomCredential
-                                        && GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL.equals(cred.getType())) {
-                                    try {
-                                        GoogleIdTokenCredential g = GoogleIdTokenCredential.createFrom(cred.getData());
-                                        JSONObject j = new JSONObject();
-                                        j.put("email", g.getId());
-                                        j.put("name", g.getDisplayName() == null ? "" : g.getDisplayName());
-                                        Uri pic = g.getProfilePictureUri();
-                                        j.put("photo", pic == null ? "" : pic.toString());
-                                        j.put("guest", false);
-                                        writeAtomic(new File(getFilesDir(), "account.json"), j.toString());
-                                    } catch (Exception e) {
-                                        signinError("Could not read the Google account: " + e.getMessage());
-                                    }
-                                } else {
-                                    signinError("Google returned an unexpected sign-in type.");
-                                }
-                            }
-
-                            @Override
-                            public void onError(GetCredentialException e) {
-                                String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                                if (e.getClass().getSimpleName().contains("Cancellation")) {
-                                    m = "Sign-in was cancelled.";
-                                } else if (e.getClass().getSimpleName().contains("NoCredential")) {
-                                    m = "No Google account was available. Check that the Android OAuth client (package dev.mysion.app + your signing key's SHA-1) is set up in Google Cloud, and that a Google account is added on this phone.";
-                                }
-                                signinError(m);
-                            }
-                        });
-            } catch (Exception e) {
-                signinError("Could not start Google sign-in: " + e.getMessage());
-            }
-        });
-    }
-
-    public void signOut() {
-        runOnUiThread(() -> {
-            try {
-                CredentialManager.create(this).clearCredentialStateAsync(new ClearCredentialStateRequest(), null,
-                        ContextCompat.getMainExecutor(this),
-                        new CredentialManagerCallback<Void, ClearCredentialException>() {
-                            @Override
-                            public void onResult(Void v) {
-                            }
-
-                            @Override
-                            public void onError(ClearCredentialException e) {
-                            }
-                        });
-            } catch (Exception ignored) {
-            }
-        });
     }
 
     // ------------------------------------------------------------------------------------------

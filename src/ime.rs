@@ -32,6 +32,7 @@ pub enum Kind {
     Chat,
     Email,
     Password,
+    Number,
 }
 
 /// Switch the keyboard layout (email keys, no autocorrect for passwords, ...).
@@ -42,11 +43,13 @@ pub fn set_kind(kind: Kind) {
         Kind::Chat => InputType::TYPE_CLASS_TEXT | InputType::TYPE_TEXT_FLAG_CAP_SENTENCES | InputType::from_bits_retain(0x0002_0000),
         Kind::Email => InputType::from_bits_retain(0x0000_0021),
         Kind::Password => InputType::from_bits_retain(0x0000_0081),
+        Kind::Number => InputType::from_bits_retain(0x0000_0002),
     };
     app.set_ime_editor_info(bits, TextInputAction::None, ImeOptions::empty());
 }
 
 #[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
 pub fn set_kind(_kind: Kind) {}
 
 #[derive(Default)]
@@ -61,11 +64,11 @@ pub struct Bridge {
 impl Bridge {
     /// Call once per frame before drawing the text box.
     #[cfg(target_os = "android")]
-    pub fn sync(&mut self, buf: &mut String, focused: bool, kind: Kind) {
-        let Some(app) = APP.get() else { return };
+    pub fn sync(&mut self, buf: &mut String, focused: bool, kind: Kind) -> Option<usize> {
+        let app = APP.get()?;
         if !focused {
             self.active = false;
-            return;
+            return None;
         }
         if !self.active {
             // Focus just arrived: hand this field's text to the keyboard.
@@ -74,12 +77,24 @@ impl Bridge {
             let end = buf.encode_utf16().count();
             app.set_text_input_state(TextInputState { text: buf.clone(), selection: TextSpan { start: end, end }, compose_region: None });
             self.last = buf.clone();
-            return;
+            return None;
         }
+        let mut moved = None;
         let state = app.text_input_state();
         if state.text != self.last {
             // The keyboard changed the text (typing, deleting, autocorrect).
             *buf = state.text.clone();
+            // Put egui's caret where the keyboard's caret is (after the typed text).
+            let mut units = 0;
+            let mut chars = 0;
+            for ch in state.text.chars() {
+                if units >= state.selection.end {
+                    break;
+                }
+                units += ch.len_utf16();
+                chars += 1;
+            }
+            moved = Some(chars);
             self.last = state.text;
         } else if *buf != self.last {
             // We changed it (message sent and cleared, hardware key, ...): tell the keyboard.
@@ -90,9 +105,22 @@ impl Bridge {
                 compose_region: None,
             });
             self.last = buf.clone();
+            moved = Some(buf.chars().count());
         }
+        moved
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn sync(&mut self, _buf: &mut String, _focused: bool, _kind: Kind) {}
+    pub fn sync(&mut self, _buf: &mut String, _focused: bool, _kind: Kind) -> Option<usize> {
+        let _ = &self.active;
+        None
+    }
+}
+
+/// Move egui's text caret to `index` (in characters) for the field with this id.
+pub fn put_caret(ctx: &eframe::egui::Context, id: eframe::egui::Id, index: usize) {
+    use eframe::egui::text::{CCursor, CCursorRange};
+    let mut state = eframe::egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(index))));
+    state.store(ctx, id);
 }

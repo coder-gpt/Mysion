@@ -44,6 +44,21 @@ fn account(email: &str) -> Account {
     Account { email: email.to_owned(), name: email.split('@').next().unwrap_or("").to_owned(), photo: String::new(), guest: false }
 }
 
+/// Validate a sign-up (format, password length, email not taken) without creating it yet.
+pub fn check_new(email: &str, password: &str) -> Result<Account, String> {
+    let email = normalize(email);
+    if !valid_email(&email) {
+        return Err("Enter a valid email address.".into());
+    }
+    if password.chars().count() < 6 {
+        return Err("Use a password with at least 6 characters.".into());
+    }
+    if load().iter().any(|e| e.email == email) {
+        return Err("An account with this email already exists. Sign in instead.".into());
+    }
+    Ok(account(&email))
+}
+
 pub fn create(email: &str, password: &str) -> Result<Account, String> {
     let email = normalize(email);
     if !valid_email(&email) {

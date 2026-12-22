@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! A small Markdown renderer for chat replies (headings, lists, quotes, code, bold/italic/inline code).
 use eframe::egui::{
     self, text::LayoutJob, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke,
@@ -104,10 +105,17 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, c: &Colors) {
             Frame::new().inner_margin(Margin { left: 12, right: 6, top: 4, bottom: 4 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(if lang.is_empty() { "code" } else { lang }).monospace().size(12.0).color(c.muted));
-                    #[cfg(not(target_os = "android"))]
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(code.to_owned());
+                        let id = egui::Id::new(("copied", code.len(), lang.len()));
+                        let now = ui.input(|i| i.time);
+                        let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < 1.5);
+                        let label = if copied { "Copied" } else { "Copy" };
+                        if ui.add(egui::Button::new(RichText::new(label).size(13.0).color(c.text)).fill(c.surface2).corner_radius(egui::CornerRadius::same(8)).min_size(egui::vec2(60.0, 28.0))).clicked() {
+                            crate::platform::copy_text(ui.ctx(), code);
+                            ui.data_mut(|d| d.insert_temp(id, now));
+                        }
+                        if copied {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
                         }
                     });
                 });

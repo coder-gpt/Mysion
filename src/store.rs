@@ -32,6 +32,30 @@ pub fn dir() -> PathBuf {
     dir
 }
 
+/// One-time wipe of everything stored on the device (accounts, chats, memories, usage limits,
+/// media). Runs once per `tag`; later launches leave the data alone.
+pub fn reset_once(tag: &str) {
+    let d = dir();
+    let marker = d.join(format!(".reset_{tag}"));
+    if marker.exists() {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(&d) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if e.file_name().to_string_lossy().starts_with(".reset_") {
+                continue;
+            }
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = std::fs::write(marker, "done");
+}
+
 /// A process-unique id (time-based, so ids stay unique across launches).
 pub fn new_id() -> u64 {
     let t = std::time::SystemTime::now()
@@ -99,7 +123,7 @@ pub fn clear_account() {
     let _ = std::fs::remove_file(account_file());
 }
 
-/// Select whose data `load`/`save` use. A first-time Google user inherits the guest history.
+/// Select whose data `load`/`save` use. A first-time signed-in user inherits the guest history.
 pub fn set_user(key: &str) {
     *USER.lock().unwrap() = key.to_owned();
     if !key.is_empty() {
@@ -187,7 +211,6 @@ pub struct Memory {
 /// Messages a user may send per calendar month (UTC). Tracked on-device.
 pub const MONTHLY_LIMIT: u32 = 300;
 pub const IMAGE_LIMIT: u32 = 20;
-pub const VIDEO_LIMIT: u32 = 5;
 pub const MEMORY_LIMIT: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -197,7 +220,6 @@ pub struct Usage {
     pub month: u32,
     pub count: u32,
     pub images: u32,
-    pub videos: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -257,17 +279,11 @@ impl Data {
     pub fn images_used(&self) -> u32 {
         if self.current() { self.usage.images } else { 0 }
     }
-    pub fn videos_used(&self) -> u32 {
-        if self.current() { self.usage.videos } else { 0 }
-    }
     pub fn limit_reached(&self) -> bool {
         self.used() >= MONTHLY_LIMIT
     }
     pub fn images_left(&self) -> u32 {
         IMAGE_LIMIT.saturating_sub(self.images_used())
-    }
-    pub fn videos_left(&self) -> u32 {
-        VIDEO_LIMIT.saturating_sub(self.videos_used())
     }
     fn roll(&mut self) {
         let m = month_index();
@@ -283,17 +299,11 @@ impl Data {
         self.roll();
         self.usage.images += 1;
     }
-    pub fn count_video(&mut self) {
-        self.roll();
-        self.usage.videos += 1;
-    }
     /// Give a generation back when the job failed.
     pub fn refund(&mut self, kind: &str) {
         self.roll();
-        match kind {
-            "video" => self.usage.videos = self.usage.videos.saturating_sub(1),
-            _ => self.usage.images = self.usage.images.saturating_sub(1),
-        }
+        let _ = kind;
+        self.usage.images = self.usage.images.saturating_sub(1);
     }
 }
 
@@ -324,21 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn image_and_video_limits() {
+    fn image_limits() {
         let mut d = Data::default();
-        assert_eq!((d.images_left(), d.videos_left()), (20, 5));
+        assert_eq!(d.images_left(), 20);
         for _ in 0..20 {
             d.count_image();
         }
-        for _ in 0..5 {
-            d.count_video();
-        }
-        assert_eq!((d.images_left(), d.videos_left()), (0, 0));
+        assert_eq!(d.images_left(), 0);
         d.refund("image");
-        d.refund("video");
-        assert_eq!((d.images_left(), d.videos_left()), (1, 1));
+        assert_eq!(d.images_left(), 1);
         d.usage.month -= 1;
-        assert_eq!((d.images_left(), d.videos_left()), (20, 5));
+        assert_eq!(d.images_left(), 20);
     }
 
     #[test]

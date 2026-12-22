@@ -1,4 +1,4 @@
-//! The "agent" side of the chat: action tags the AI can write (remember / recall / images / video)
+//! The "agent" side of the chat: action tags the AI can write (remember / recall / images)
 //! and the on-device memory search that feeds them.
 use crate::store::{Memory, MEMORY_LIMIT};
 
@@ -9,21 +9,19 @@ pub enum Action {
     Recall(String),
     Image(String),
     Edit(String),
-    Video(String),
 }
 
 /// Explains the action tags to the model.
 pub const TOOLS_PROMPT: &str = "\
 You can trigger actions by writing a tag on its own line. The app runs them and hides the tag from the user.
-[[remember: <fact or preference about the user worth keeping>]] saves a long-term memory. Use it when the user shares something durable about themselves or asks you to remember something. Never mention that you saved it unless asked.
+[[remember: <fact or preference about the user worth keeping>]] saves a long-term memory. Save automatically, without being asked, whenever the user reveals something durable and useful for future chats: their name, where they live or work, projects they are building, tools and languages they use, preferences, goals, important people or dates. Also save when they ask you to remember something. Write each memory as one short, self-contained sentence about the user. Do not save one-off questions, passwords or other secrets, or things that will be stale tomorrow. You may write several remember tags in one reply. Never mention that you saved it unless asked.
 [[recall: <search words>]] looks up saved memories. Use it only if the memories below do not contain what you need; the results arrive and you then answer normally.
 [[forget: <words from the memory>]] deletes a memory when the user asks you to forget something.
 [[image: <detailed visual prompt in English>]] generates a new image when the user asks you to draw, create or generate a picture.
 [[edit: <instruction>]] edits the user's most recent image (for example 'make it black and white', 'remove the background', 'add a hat').
-[[video: <detailed prompt in English>]] generates a short video (about 6 seconds) when the user asks for a video.
-When you use image, edit or video, add one short friendly sentence for the user. Only use an action when it is clearly wanted.";
+When you use image or edit, add one short friendly sentence for the user. Only use an action when it is clearly wanted.";
 
-const NAMES: &[&str] = &["remember", "forget", "recall", "image", "edit", "video"];
+const NAMES: &[&str] = &["remember", "forget", "recall", "image", "edit"];
 
 fn to_action(name: &str, arg: &str) -> Option<Action> {
     let arg = arg.trim().to_owned();
@@ -36,7 +34,6 @@ fn to_action(name: &str, arg: &str) -> Option<Action> {
         "recall" => Action::Recall(arg),
         "image" => Action::Image(arg),
         "edit" => Action::Edit(arg),
-        "video" => Action::Video(arg),
         _ => return None,
     })
 }
@@ -204,9 +201,9 @@ mod tests {
 
     #[test]
     fn leaves_unknown_double_brackets_alone() {
-        let (clean, acts) = parse("see [[wiki: link]] and [[video: sunrise timelapse]]");
+        let (clean, acts) = parse("see [[wiki: link]] and [[image: sunrise timelapse]]");
         assert_eq!(clean, "see [[wiki: link]] and");
-        assert_eq!(acts, vec![Action::Video("sunrise timelapse".into())]);
+        assert_eq!(acts, vec![Action::Image("sunrise timelapse".into())]);
     }
 
     #[test]

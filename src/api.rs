@@ -1,5 +1,5 @@
 //! Client for Cloudflare Workers AI (REST): streaming chat, image understanding, document reading,
-//! image generation / editing and video generation. Everything runs on worker threads.
+//! image generation and editing. Everything runs on worker threads.
 use std::{
     io::{BufRead, BufReader, Read},
     path::PathBuf,
@@ -10,7 +10,7 @@ use std::{
 use serde_json::{json, Value};
 
 use crate::{
-    agent, media, platform,
+    agent, media,
     store::Attachment,
 };
 
@@ -25,7 +25,6 @@ pub const MODELS: &[(&str, &str, &str)] = &[
 const VISION_MODEL: &str = "@cf/meta/llama-3.2-11b-vision-instruct";
 const IMAGE_MODEL: &str = "@cf/black-forest-labs/flux-1-schnell";
 const EDIT_MODEL: &str = "black-forest-labs/flux-1-kontext-pro";
-const VIDEO_MODEL: &str = "lightricks/ltx-2-3-fast";
 /// Longest document text handed to the model.
 const DOC_CHARS: usize = 15_000;
 
@@ -47,9 +46,15 @@ pub enum Event {
     Title(String),
     /// What the AI saw in an attachment (cached so follow-up questions work).
     Described { path: String, desc: String },
-    /// A generated image / video is ready.
+    /// A generated image is ready.
     Media { msg_id: u64, att: Attachment },
     MediaError { msg_id: u64, kind: String, error: String },
+    /// Result of sending a sign-in code email.
+    Mail(Result<(), String>),
+    /// A newer app version exists on the update site.
+    UpdateInfo(String),
+    /// The new APK was downloaded (path) or failed.
+    UpdateReady(Result<String, String>),
 }
 
 /// Credentials are baked in at build time (GitHub Actions secrets), never entered by users.
@@ -381,14 +386,12 @@ pub enum Job {
     Image(String),
     /// (instruction, path of the picture to edit)
     Edit(String, String),
-    Video(String),
 }
 
 impl Job {
     pub fn kind(&self) -> &'static str {
         match self {
             Job::Image(_) | Job::Edit(..) => "image",
-            Job::Video(_) => "video",
         }
     }
 }
@@ -434,19 +437,6 @@ fn make_media(job: &Job) -> Result<Attachment, String> {
             let out = v["result"]["image"].as_str().or_else(|| v["result"]["output"].as_str()).ok_or("no picture came back")?;
             let path = save_output(&agent, out, "jpg")?;
             Ok(attachment("image", &path, &format!("edit: {prompt}"), ""))
-        }
-        Job::Video(prompt) => {
-            let agent = http(600);
-            let body = json!({"model": VIDEO_MODEL, "input": {
-                "prompt": prompt.chars().take(2000).collect::<String>(),
-                "duration": 6, "resolution": "1280x720", "fps": 24, "generate_audio": true
-            }});
-            let v = post_json(&agent, &unified_endpoint(&account), &token, body)?;
-            check_state(&v)?;
-            let out = v["result"]["video"].as_str().or_else(|| v["result"]["output"].as_str()).ok_or("no video came back")?;
-            let path = save_output(&agent, out, "mp4")?;
-            let thumb = platform::video_thumb(&path.to_string_lossy()).unwrap_or_default();
-            Ok(attachment("video", &path, prompt, &thumb))
         }
     }
 }

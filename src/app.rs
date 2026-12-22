@@ -15,8 +15,8 @@ use crate::{
     agent::{self, Action},
     auth,
     api::{self, Event, Job, Turn, MODELS},
-    ime, markdown, media, platform,
-    store::{self, Account, Attachment, Chat, Data, Msg, IMAGE_LIMIT, MEMORY_LIMIT, MONTHLY_LIMIT, VIDEO_LIMIT},
+    ime, mail, markdown, media, platform, update,
+    store::{self, Account, Attachment, Chat, Data, Msg, IMAGE_LIMIT, MEMORY_LIMIT, MONTHLY_LIMIT},
     theme::{self, Colors},
 };
 
@@ -37,6 +37,25 @@ struct Streaming {
     cancel: Arc<AtomicBool>,
 }
 
+/// A sign-in waiting for the emailed code.
+struct PendingAuth {
+    account: Account,
+    /// Set for sign-ups: the account is only created once the code is verified.
+    signup_password: Option<String>,
+    code: String,
+    sent_at: Instant,
+    expires: Instant,
+    attempts: u8,
+    sending: bool,
+}
+
+enum UpdateState {
+    None,
+    Available(String),
+    Downloading,
+    Failed(String),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Login,
@@ -48,7 +67,6 @@ enum Screen {
 enum Mode {
     Chat,
     Image,
-    Video,
 }
 
 pub struct MysionApp {
@@ -84,11 +102,14 @@ pub struct MysionApp {
     /// Keyboard height in points (smoothed) and whether it was open last frame.
     ime_h: f32,
     ime_open: bool,
-    /// Keep polling for results from the Android side (file picker, Google sign-in) until then.
+    /// Keep polling for results from the Android side (file picker) until then.
     poll_until: Option<Instant>,
     last_poll: Instant,
-    signing_in: bool,
     login_error: String,
+    pending: Option<PendingAuth>,
+    code_input: String,
+    ime_code: ime::Bridge,
+    update: UpdateState,
     toast: Option<(String, Instant)>,
     /// The current reply already used its one memory lookup.
     recall_used: bool,
@@ -131,11 +152,17 @@ impl MysionApp {
             ime_open: false,
             poll_until: None,
             last_poll: Instant::now(),
-            signing_in: false,
             login_error: String::new(),
+            pending: None,
+            code_input: String::new(),
+            ime_code: ime::Bridge::default(),
+            update: UpdateState::None,
             toast: None,
             recall_used: false,
         };
+        // One-time wipe of all accounts, chats, memories and usage limits (this release starts fresh).
+        store::reset_once("2026-12-22");
+        update::spawn_check(cc.egui_ctx.clone(), app.tx.clone());
         // Already signed in (or chose guest) on a previous launch: go straight to the chat.
         if let Some(acc) = store::load_account() {
             app.enter(acc);
@@ -163,7 +190,7 @@ impl MysionApp {
         self.draft = data.settings.clone();
         self.data = data;
         self.screen = Screen::Chat;
-        self.signing_in = false;
+        self.pending = None;
         self.login_error.clear();
         self.scroll_to_bottom = true;
         self.applied_light = None;
@@ -172,7 +199,6 @@ impl MysionApp {
     fn sign_out(&mut self) {
         self.stop();
         self.persist();
-        platform::sign_out();
         store::clear_account();
         store::set_user("");
         self.data = Data::default();
@@ -262,10 +288,9 @@ impl MysionApp {
         }
         match self.mode {
             Mode::Chat => {}
-            Mode::Image | Mode::Video => {
+            Mode::Image => {
                 if !text.is_empty() {
-                    let mode = self.mode;
-                    self.send_direct(ctx, text, atts, mode);
+                    self.send_direct(ctx, text, atts);
                 }
                 return;
             }
@@ -311,16 +336,15 @@ impl MysionApp {
         ctx.request_repaint();
     }
 
-    /// "Create image" / "Create video" mode: the text goes straight to the generator.
-    fn send_direct(&mut self, ctx: &egui::Context, text: &str, atts: Vec<Attachment>, mode: Mode) {
+    /// "Create image" mode: the text goes straight to the generator (or editor, with a picture attached).
+    fn send_direct(&mut self, ctx: &egui::Context, text: &str, atts: Vec<Attachment>) {
         let id = self.ensure_chat(text);
         let src = atts.iter().find(|a| a.kind == "image").map(|a| a.path.clone());
-        let (job, kind) = match (mode, src) {
-            (Mode::Video, _) => (Job::Video(text.to_owned()), "video"),
-            (_, Some(src)) => (Job::Edit(text.to_owned(), src), "edit"),
-            _ => (Job::Image(text.to_owned()), "image"),
+        let (job, kind) = match src {
+            Some(src) => (Job::Edit(text.to_owned(), src), "edit"),
+            None => (Job::Image(text.to_owned()), "image"),
         };
-        let allowed = if job.kind() == "video" { self.data.videos_left() > 0 } else { self.data.images_left() > 0 };
+        let allowed = self.data.images_left() > 0;
         let msg_id = {
             let Some(chat) = self.chat_mut(id) else { return };
             let mut m = Msg::new(true, text);
@@ -329,8 +353,6 @@ impl MysionApp {
             let mut reply = Msg::new(false, "");
             if allowed {
                 reply.pending = Some(kind.to_owned());
-            } else if job.kind() == "video" {
-                reply.text = format!("You've used all {VIDEO_LIMIT} video generations for this month.");
             } else {
                 reply.text = format!("You've used all {IMAGE_LIMIT} image generations for this month.");
             }
@@ -340,11 +362,7 @@ impl MysionApp {
             rid
         };
         if allowed {
-            if job.kind() == "video" {
-                self.data.count_video();
-            } else {
-                self.data.count_image();
-            }
+            self.data.count_image();
             api::spawn_job(ctx.clone(), id, msg_id, job, self.tx.clone());
         }
         self.mode = Mode::Chat;
@@ -390,7 +408,6 @@ impl MysionApp {
                     Some(src) => jobs.push(Job::Edit(p, src)),
                     None => notes.push("I couldn't find a picture to edit. Attach one with the + button.".into()),
                 },
-                Action::Video(p) => jobs.push(Job::Video(p)),
             }
         }
 
@@ -420,18 +437,11 @@ impl MysionApp {
         let mut started: Vec<(u64, Job)> = Vec::new();
         let msg_id = self.chat_mut(id).and_then(|c| c.messages.last()).map(|m| m.id).unwrap_or(0);
         for job in jobs {
-            let video = job.kind() == "video";
-            let left = if video { self.data.videos_left() } else { self.data.images_left() };
-            if left == 0 {
-                let (n, what) = if video { (VIDEO_LIMIT, "video") } else { (IMAGE_LIMIT, "image") };
-                notes.push(format!("You've used all {n} {what} generations for this month."));
+            if self.data.images_left() == 0 {
+                notes.push(format!("You've used all {IMAGE_LIMIT} image generations for this month."));
                 continue;
             }
-            if video {
-                self.data.count_video();
-            } else {
-                self.data.count_image();
-            }
+            self.data.count_image();
             started.push((msg_id, job));
         }
         if text.is_empty() && started.is_empty() && notes.is_empty() {
@@ -497,13 +507,46 @@ impl MysionApp {
                 Event::Media { msg_id, att } => {
                     if let Some(m) = self.chat_mut(id).and_then(|c| c.messages.iter_mut().find(|m| m.id == msg_id)) {
                         if m.text.trim().is_empty() {
-                            m.text = if att.kind == "video" { "Here's your video." } else { "Here's your image." }.into();
+                            m.text = "Here's your image.".into();
                         }
                         m.pending = None;
                         m.atts.push(att);
                     }
                     self.scroll_to_bottom = true;
                     self.persist();
+                    continue;
+                }
+                Event::Mail(r) => {
+                    if let Some(p) = self.pending.as_mut() {
+                        match r {
+                            Ok(()) => {
+                                p.sending = false;
+                                p.sent_at = Instant::now();
+                            }
+                            Err(e) => {
+                                self.pending = None;
+                                self.login_error = e;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Event::UpdateInfo(v) => {
+                    self.update = UpdateState::Available(v);
+                    continue;
+                }
+                Event::UpdateReady(r) => {
+                    match r {
+                        Ok(path) => {
+                            if platform::install_apk(&path) {
+                                self.update = UpdateState::None;
+                            } else {
+                                self.toast("Allow Mysion to install apps in the settings page that opened, then tap Update again");
+                                self.update = UpdateState::Available("new".into());
+                            }
+                        }
+                        Err(e) => self.update = UpdateState::Failed(e),
+                    }
                     continue;
                 }
                 Event::MediaError { msg_id, kind, error } => {
@@ -551,7 +594,7 @@ impl MysionApp {
         }
     }
 
-    /// Results from the Android side: picked files and the Google sign-in outcome.
+    /// Results from the Android side: picked files.
     fn poll_platform(&mut self, ctx: &egui::Context) {
         let waiting = self.poll_until.is_some_and(|t| Instant::now() < t);
         if !waiting {
@@ -565,18 +608,6 @@ impl MysionApp {
         self.last_poll = Instant::now();
         ctx.request_repaint_after(Duration::from_millis(250));
 
-        if self.signing_in {
-            if let Some(acc) = store::load_account() {
-                self.enter(acc);
-                self.poll_until = None;
-                return;
-            }
-            if let Some(e) = platform::take_signin_error() {
-                self.signing_in = false;
-                self.login_error = e;
-                self.poll_until = None;
-            }
-        }
         if self.screen == Screen::Chat {
             let picked = platform::take_inbox();
             if !picked.is_empty() {
@@ -646,6 +677,7 @@ impl eframe::App for MysionApp {
         self.ime_h = ctx.animate_value_with_time(Id::new("ime_h"), target, 0.12);
 
         if self.screen == Screen::Login {
+            self.update_banner(ui, &c);
             CentralPanel::default().frame(Frame::new().fill(c.bg)).show(ui, |ui| self.login_screen(ui, &c));
             return;
         }
@@ -664,6 +696,8 @@ impl eframe::App for MysionApp {
                 .frame(Frame::new().fill(c.side).inner_margin(Margin::same(12)))
                 .show(ui, |ui| self.sidebar(ui, &c));
         }
+
+        self.update_banner(ui, &c);
 
         Panel::top("topbar")
             .frame(Frame::new().fill(c.bg).inner_margin(Margin { left: 12, right: 12, top: TOP_INSET, bottom: 8 }))
@@ -941,6 +975,7 @@ impl MysionApp {
         let mut messages: Vec<Msg> = self.current_chat().map(|ch| ch.messages.clone()).unwrap_or_default();
         let last = messages.len().saturating_sub(1);
         let mut regenerate = false;
+        let mut copied = false;
         let mut open: Option<(String, String)> = None;
         let mut save: Option<(String, String)> = None;
 
@@ -1038,9 +1073,9 @@ impl MysionApp {
                                     }
                                     if i == last && !typing && !m.text.is_empty() && m.pending.is_none() {
                                         ui.horizontal(|ui| {
-                                            #[cfg(not(target_os = "android"))]
                                             if icon_button(ui, Icon::Copy, c).on_hover_text("Copy").clicked() {
-                                                ui.ctx().copy_text(m.text.clone());
+                                                platform::copy_text(ui.ctx(), &m.text);
+                                                copied = true;
                                             }
                                             if icon_button(ui, Icon::Redo, c).on_hover_text("Regenerate").clicked() {
                                                 regenerate = true;
@@ -1061,6 +1096,9 @@ impl MysionApp {
         if let Some((path, mime)) = save {
             let ok = platform::save_to_gallery(&path, &mime);
             self.toast(if ok { "Saved to your gallery" } else { "Could not save to the gallery" });
+        }
+        if copied {
+            self.toast("Copied");
         }
         if regenerate {
             let ctx = ui.ctx().clone();
@@ -1113,7 +1151,9 @@ impl MysionApp {
         let mut submit = false;
         let limit_hit = self.data.limit_reached();
         let focused = ui.memory(|m| m.has_focus(input_id));
-        self.ime.sync(&mut self.input, focused, ime::Kind::Chat);
+        if let Some(i) = self.ime.sync(&mut self.input, focused, ime::Kind::Chat) {
+            ime::put_caret(&ctx, input_id, i);
+        }
 
         // Desktop: Enter sends, Shift+Enter inserts a newline. On touch devices Enter is a newline.
         #[cfg(not(target_os = "android"))]
@@ -1148,12 +1188,8 @@ impl MysionApp {
 
                     if mode != Mode::Chat {
                         ui.horizontal(|ui| {
-                            let (label, left) = if mode == Mode::Image {
-                                ("Create image", self.data.images_left())
-                            } else {
-                                ("Create video", self.data.videos_left())
-                            };
-                            ui.label(RichText::new(format!("{label}  ·  {left} left this month")).size(13.5).color(c.accent));
+                            let left = self.data.images_left();
+                            ui.label(RichText::new(format!("Create image  ·  {left} left this month")).size(13.5).color(c.accent));
                             if ui.add(Button::new(RichText::new("Cancel").size(13.0).color(c.muted)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
                                 leave_mode = true;
                             }
@@ -1187,7 +1223,6 @@ impl MysionApp {
                         Mode::Chat => "Ask Mysion anything...",
                         Mode::Image if self.staged.iter().any(|a| a.kind == "image") => "How should I edit this picture?",
                         Mode::Image => "Describe the image you want...",
-                        Mode::Video => "Describe the video you want...",
                     };
                     let edit = ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                         ui.add(
@@ -1207,7 +1242,7 @@ impl MysionApp {
                     }
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        // "+" on the left: attach files, create images / videos, memory.
+                        // "+" on the left: attach files, create images, memory.
                         let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
                         self.plus_rect = rect;
                         let p = ui.painter();
@@ -1294,7 +1329,8 @@ impl MysionApp {
                 ui.label(RichText::new(who).strong().color(c.strong));
                 ui.add_space(4.0);
                 ui.label(format!("Messages this month: {} / {}", self.data.used(), MONTHLY_LIMIT));
-                ui.label(format!("Images: {} / {}    Videos: {} / {}", self.data.images_used(), IMAGE_LIMIT, self.data.videos_used(), VIDEO_LIMIT));
+                ui.label(RichText::new(format!("Version {}", update::current())).size(12.5).color(c.muted));
+                ui.label(format!("Images this month: {} / {}", self.data.images_used(), IMAGE_LIMIT));
                 ui.add_space(4.0);
                 ui.label("Model");
                 for (id, name, desc) in MODELS {
@@ -1372,17 +1408,15 @@ fn attachment_view(ui: &mut Ui, a: &Attachment, c: &Colors, max: f32) -> egui::R
     resp
 }
 
-/// Shimmering placeholder while an image / video is being made.
+/// Shimmering placeholder while an image is being made.
 fn generating_box(ui: &mut Ui, kind: &str, c: &Colors, w: f32) {
-    let video = kind == "video";
-    let (rect, _) = ui.allocate_exact_size(vec2(w.min(360.0), if video { w.min(360.0) * 9.0 / 16.0 } else { w.min(360.0) }), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w.min(360.0), w.min(360.0)), Sense::hover());
     let t = ui.input(|i| i.time) as f32;
     let pulse = (t * 2.0).sin() * 0.5 + 0.5;
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(14), c.surface2.gamma_multiply(0.6 + 0.4 * pulse));
     p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
     let label = match kind {
-        "video" => "Creating your video... this can take a minute",
         "edit" => "Editing your picture...",
         _ => "Creating your image...",
     };
@@ -1429,11 +1463,6 @@ impl MysionApp {
                     let img = format!("{} of {IMAGE_LIMIT} left this month", self.data.images_left());
                     if menu_row(ui, "Create image", &img, c).clicked() {
                         self.mode = Mode::Image;
-                        close = true;
-                    }
-                    let vid = format!("{} of {VIDEO_LIMIT} left this month", self.data.videos_left());
-                    if menu_row(ui, "Create video", &vid, c).clicked() {
-                        self.mode = Mode::Video;
                         close = true;
                     }
                     let mem = format!("{} saved", self.data.memories.len());
@@ -1536,10 +1565,18 @@ impl MysionApp {
     }
 
     fn login_screen(&mut self, ui: &mut Ui, c: &Colors) {
+        let ctx = ui.ctx().clone();
         let w = (ui.available_width() - 48.0).clamp(240.0, 360.0);
+        let mut go = false;
+        let mut guest = false;
+        let mut verify = false;
+        let mut resend = false;
+        let mut back = false;
+        let mut toggle = false;
+        let pending = self.pending.as_ref().map(|p| (p.account.email.clone(), p.sending, p.sent_at.elapsed() >= Duration::from_secs(30)));
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(if self.ime_h > 1.0 { 12.0 } else { (ui.available_height() * 0.18).max(48.0) });
+                ui.add_space(if self.ime_h > 1.0 { 12.0 } else { (ui.available_height() * 0.16).max(40.0) });
                 let (rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
                 for (r, a) in [(56.0, 10u8), (44.0, 16), (34.0, 24)] {
                     ui.painter().circle_filled(rect.center(), r, c.accent.gamma_multiply(a as f32 / 255.0));
@@ -1549,94 +1586,237 @@ impl MysionApp {
                 ui.add_space(16.0);
                 ui.label(RichText::new("Mysion").size(38.0).strong().color(c.strong));
                 ui.label(RichText::new("Chat, create and remember.").size(16.5).color(c.muted));
-                ui.add_space(34.0);
+                ui.add_space(30.0);
 
-                if self.signing_in {
-                    ui.add(egui::Spinner::new().size(26.0).color(c.accent));
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Waiting for Google...").color(c.muted));
-                    ui.add_space(8.0);
-                    if ui.add(Button::new(RichText::new("Cancel").color(c.muted)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
-                        self.signing_in = false;
-                        self.poll_until = None;
+                let field = |ui: &mut Ui, text: &mut String, id: Id, hint: &str, password: bool| {
+                    ui.add(TextEdit::singleline(text).id(id).password(password).hint_text(hint).desired_width(w).margin(Margin::symmetric(14, 12)))
+                };
+                let primary = |label: &str| {
+                    Button::new(RichText::new(label).size(16.5).strong().color(c.accent_ink))
+                        .fill(c.accent)
+                        .corner_radius(CornerRadius::same(27))
+                        .min_size(vec2(w, 52.0))
+                };
+                let link = |label: &str| Button::new(RichText::new(label).size(14.0).color(c.accent)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+
+                if let Some((email, sending, can_resend)) = &pending {
+                    // ---- step 2: enter the emailed code ----
+                    let code_id = Id::new("login_code");
+                    let focused = ui.memory(|m| m.has_focus(code_id));
+                    if let Some(i) = self.ime_code.sync(&mut self.code_input, focused, ime::Kind::Number) {
+                        ime::put_caret(&ctx, code_id, i);
                     }
-                } else {
-                    // Continue with Google
-                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 54.0), Sense::click());
-                    let p = ui.painter();
-                    let fill = if resp.hovered() { Color32::from_rgb(0xf1, 0xf1, 0xf1) } else { Color32::WHITE };
-                    p.rect_filled(rect, CornerRadius::same(27), fill);
-                    p.text(rect.left_center() + vec2(26.0, 0.0), Align2::CENTER_CENTER, "G", egui::FontId::proportional(24.0), Color32::from_rgb(0x42, 0x85, 0xf4));
-                    p.text(rect.center() + vec2(10.0, 0.0), Align2::CENTER_CENTER, "Continue with Google", egui::FontId::proportional(17.0), Color32::from_rgb(0x1f, 0x1f, 0x1f));
-                    if resp.clicked() {
-                        self.login_error.clear();
-                        if platform::google_configured() {
-                            self.signing_in = true;
-                            self.poll_until = Some(Instant::now() + Duration::from_secs(180));
-                            platform::start_google_sign_in();
-                        } else {
-                            self.login_error = "Google sign-in isn't set up in this build yet. The GOOGLE_CLIENT_ID secret is missing (see the README). You can continue as a guest for now.".into();
+                    self.code_input.retain(|ch| ch.is_ascii_digit());
+                    self.code_input.truncate(6);
+                    ui.scope(|ui| {
+                        ui.set_max_width(w);
+                        ui.add(egui::Label::new(RichText::new(format!("We emailed a 6-digit code to {email}.")).size(15.0).color(c.text)).wrap());
+                    });
+                    ui.add_space(12.0);
+                    let r = field(ui, &mut self.code_input, code_id, "6-digit code", false);
+                    if r.has_focus() {
+                        ctx.request_repaint_after(Duration::from_millis(33));
+                    }
+                    ui.add_space(10.0);
+                    if *sending {
+                        ui.add(egui::Spinner::new().size(22.0).color(c.accent));
+                        ui.label(RichText::new("Sending the email...").color(c.muted));
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    } else {
+                        if ui.add(primary("Verify")).clicked() || self.code_input.len() == 6 {
+                            verify = true;
+                        }
+                        if ui.add_enabled(*can_resend, link("Send the code again")).clicked() {
+                            resend = true;
+                        }
+                        if ui.add(link("Use a different email")).clicked() {
+                            back = true;
                         }
                     }
-                    ui.add_space(12.0);
-                    let guest = Button::new(RichText::new("Continue as guest").size(16.5).color(c.strong))
+                } else {
+                    // ---- step 1: email + password ----
+                    let email_id = Id::new("login_email");
+                    let pass_id = Id::new("login_pass");
+                    let (ef, pf) = ui.memory(|m| (m.has_focus(email_id), m.has_focus(pass_id)));
+                    if let Some(i) = self.ime_email.sync(&mut self.form_email, ef, ime::Kind::Email) {
+                        ime::put_caret(&ctx, email_id, i);
+                    }
+                    if let Some(i) = self.ime_pass.sync(&mut self.form_pass, pf, ime::Kind::Password) {
+                        ime::put_caret(&ctx, pass_id, i);
+                    }
+                    let e = field(ui, &mut self.form_email, email_id, "Email", false);
+                    ui.add_space(6.0);
+                    let pw = field(ui, &mut self.form_pass, pass_id, "Password", true);
+                    if e.has_focus() || pw.has_focus() {
+                        ctx.request_repaint_after(Duration::from_millis(33));
+                    }
+                    ui.add_space(10.0);
+                    let enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let label = if self.form_signup { "Create account" } else { "Sign in" };
+                    if ui.add(primary(label)).clicked() || enter {
+                        go = true;
+                    }
+                    let switch = if self.form_signup { "Already have an account? Sign in" } else { "New here? Create an account" };
+                    if ui.add(link(switch)).clicked() {
+                        toggle = true;
+                    }
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("or").size(13.5).color(c.muted));
+                    ui.add_space(8.0);
+                    let g = Button::new(RichText::new("Continue as guest").size(16.5).color(c.strong))
                         .fill(c.surface)
                         .stroke(Stroke::new(1.0, c.border))
                         .corner_radius(CornerRadius::same(27))
-                        .min_size(vec2(w, 54.0));
-                    if ui.add(guest).clicked() {
-                        self.enter(Account::guest());
+                        .min_size(vec2(w, 52.0));
+                    if ui.add(g).clicked() {
+                        guest = true;
                     }
                 }
                 if !self.login_error.is_empty() {
-                    ui.add_space(16.0);
+                    ui.add_space(14.0);
                     ui.scope(|ui| {
                         ui.set_max_width(w);
                         ui.add(egui::Label::new(RichText::new(&self.login_error).color(c.danger).size(14.0)).wrap());
                     });
                 }
-                if !self.signing_in {
-                    ui.add_space(18.0);
-                    ui.label(RichText::new("or use an email").size(13.5).color(c.muted));
-                    ui.add_space(8.0);
-                    let email_id = Id::new("login_email");
-                    let pass_id = Id::new("login_pass");
-                    let (ef, pf) = ui.memory(|m| (m.has_focus(email_id), m.has_focus(pass_id)));
-                    self.ime_email.sync(&mut self.form_email, ef, ime::Kind::Email);
-                    self.ime_pass.sync(&mut self.form_pass, pf, ime::Kind::Password);
-                    let e = ui.add(TextEdit::singleline(&mut self.form_email).id(email_id).hint_text("Email").desired_width(w).margin(Margin::symmetric(14, 12)));
-                    ui.add_space(6.0);
-                    let pw = ui.add(TextEdit::singleline(&mut self.form_pass).id(pass_id).password(true).hint_text("Password").desired_width(w).margin(Margin::symmetric(14, 12)));
-                    if e.has_focus() || pw.has_focus() {
-                        ui.ctx().request_repaint_after(Duration::from_millis(33));
-                    }
-                    ui.add_space(10.0);
-                    let label = if self.form_signup { "Create account" } else { "Sign in" };
-                    let go = Button::new(RichText::new(label).size(16.5).strong().color(c.accent_ink)).fill(c.accent).corner_radius(CornerRadius::same(27)).min_size(vec2(w, 50.0));
-                    let enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.add(go).clicked() || enter {
-                        let r = if self.form_signup { auth::create(&self.form_email, &self.form_pass) } else { auth::login(&self.form_email, &self.form_pass) };
-                        match r {
-                            Ok(acc) => {
-                                self.form_pass.clear();
-                                self.enter(acc);
-                            }
-                            Err(e) => self.login_error = e,
-                        }
-                    }
-                    let switch = if self.form_signup { "Already have an account? Sign in" } else { "New here? Create an account" };
-                    if ui.add(Button::new(RichText::new(switch).size(14.0).color(c.accent)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
-                        self.form_signup = !self.form_signup;
-                        self.login_error.clear();
-                    }
-                }
-                ui.add_space(26.0);
+                ui.add_space(22.0);
                 ui.scope(|ui| {
                     ui.set_max_width(w);
-                    ui.add(egui::Label::new(RichText::new("Accounts are stored only on this phone: there is no password reset. Signing in keeps your chats and memories separate for each account on this device.").size(12.5).color(c.muted)).wrap());
+                    ui.add(egui::Label::new(RichText::new("We email you a code each time you sign in. Accounts, chats and memories are stored only on this phone, so there is no password reset.").size(12.5).color(c.muted)).wrap());
                 });
                 ui.add_space(self.ime_h + 24.0);
             });
         });
+
+        if toggle {
+            self.form_signup = !self.form_signup;
+            self.login_error.clear();
+        }
+        if guest {
+            self.enter(Account::guest());
+        } else if go {
+            self.begin_auth(&ctx);
+        } else if verify {
+            self.verify_code();
+        } else if resend {
+            self.resend_code(&ctx);
+        } else if back {
+            self.pending = None;
+            self.code_input.clear();
+            self.login_error.clear();
+        }
     }
+
+    /// Check the email/password, then email a code.
+    fn begin_auth(&mut self, ctx: &egui::Context) {
+        self.login_error.clear();
+        if !mail::configured() {
+            self.login_error = "Email codes aren't set up in this build yet (the BREVO_API_KEY and BREVO_SENDER secrets are missing, see the docs). You can continue as a guest for now.".into();
+            return;
+        }
+        let checked = if self.form_signup {
+            auth::check_new(&self.form_email, &self.form_pass)
+        } else {
+            auth::login(&self.form_email, &self.form_pass)
+        };
+        match checked {
+            Ok(account) => {
+                let code = mail::new_code();
+                mail::spawn_send(ctx.clone(), account.email.clone(), code.clone(), self.tx.clone());
+                self.code_input.clear();
+                self.pending = Some(PendingAuth {
+                    account,
+                    signup_password: self.form_signup.then(|| self.form_pass.clone()),
+                    code,
+                    sent_at: Instant::now(),
+                    expires: Instant::now() + Duration::from_secs(600),
+                    attempts: 0,
+                    sending: true,
+                });
+            }
+            Err(e) => self.login_error = e,
+        }
+    }
+
+    fn resend_code(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.pending.as_mut() else { return };
+        p.code = mail::new_code();
+        p.attempts = 0;
+        p.sending = true;
+        p.sent_at = Instant::now();
+        p.expires = Instant::now() + Duration::from_secs(600);
+        mail::spawn_send(ctx.clone(), p.account.email.clone(), p.code.clone(), self.tx.clone());
+        self.code_input.clear();
+        self.login_error.clear();
+    }
+
+    fn verify_code(&mut self) {
+        let typed = self.code_input.trim().to_owned();
+        let Some(p) = self.pending.as_mut() else { return };
+        if typed.len() != 6 {
+            self.login_error = "Enter the 6-digit code from the email.".into();
+            return;
+        }
+        if Instant::now() > p.expires {
+            self.code_input.clear();
+            self.login_error = "That code expired. Tap \"Send the code again\".".into();
+            return;
+        }
+        if typed != p.code {
+            p.attempts += 1;
+            self.code_input.clear();
+            if p.attempts >= 5 {
+                self.pending = None;
+                self.login_error = "Too many wrong codes. Start again.".into();
+            } else {
+                self.login_error = "That code is wrong. Check the email and try again.".into();
+            }
+            return;
+        }
+        let p = self.pending.take().expect("pending");
+        let account = match p.signup_password {
+            Some(pw) => match auth::create(&p.account.email, &pw) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.login_error = e;
+                    return;
+                }
+            },
+            None => p.account,
+        };
+        self.form_pass.clear();
+        self.code_input.clear();
+        self.enter(account);
+    }
+
+    /// Slim bar at the top when a newer version of the app is available.
+    fn update_banner(&mut self, ui: &mut Ui, c: &Colors) {
+        let (text, button) = match &self.update {
+            UpdateState::None => return,
+            UpdateState::Available(v) => (format!("Update available: version {v}"), Some("Update")),
+            UpdateState::Downloading => ("Downloading the update...".to_owned(), None),
+            UpdateState::Failed(e) => (format!("Update failed: {e}"), Some("Try again")),
+        };
+        let mut click = false;
+        Panel::top("update_bar")
+            .frame(Frame::new().fill(c.accent.gamma_multiply(0.18)).inner_margin(Margin { left: 14, right: 10, top: TOP_INSET.max(10), bottom: 8 }))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(text).size(14.0).color(c.strong)).wrap());
+                    if let Some(b) = button {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new(RichText::new(b).strong().color(c.accent_ink)).fill(c.accent).corner_radius(CornerRadius::same(16))).clicked() {
+                                click = true;
+                            }
+                        });
+                    }
+                });
+            });
+        if click {
+            self.update = UpdateState::Downloading;
+            update::spawn_download(ui.ctx().clone(), self.tx.clone());
+        }
+    }
+
 }

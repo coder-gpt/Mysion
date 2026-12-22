@@ -4,10 +4,12 @@ mod api;
 mod auth;
 mod app;
 mod ime;
+mod mail;
 mod markdown;
 mod media;
 mod platform;
 mod store;
+mod update;
 mod theme;
 
 pub fn run(options: eframe::NativeOptions) -> eframe::Result {
