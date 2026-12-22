@@ -1,3 +1,4 @@
+use std::time::Duration;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{channel, Receiver, Sender},
@@ -58,12 +59,18 @@ impl MysionApp {
             data.settings.model = MODELS[0].0.to_owned();
         }
         let (tx, rx) = channel();
-        let data_first_id = data.chats.first().map(|c| c.id);
+        // A reply that was cut off by closing the app has no text; drop the empty placeholder.
+        for chat in &mut data.chats {
+            if chat.messages.last().is_some_and(|m| !m.user && m.text.is_empty()) {
+                chat.messages.pop();
+            }
+        }
+        // Reopen the most recent chat so the conversation is there when the app starts.
+        let latest = data.chats.iter().max_by_key(|c| c.updated).map(|c| c.id);
         Self {
             draft: data.settings.clone(),
             data,
-            // Dev aid: MYSION_OPEN_LAST=1 reopens the newest chat on launch.
-            current: if std::env::var_os("MYSION_OPEN_LAST").is_some() { data_first_id } else { None },
+            current: latest,
             input: String::new(),
             search: String::new(),
             drawer: false,
@@ -72,7 +79,7 @@ impl MysionApp {
             tx,
             rx,
             applied_light: None,
-            scroll_to_bottom: false,
+            scroll_to_bottom: true,
             reveal_chat: None,
             shown: 0.0,
             ime: ime::Bridge::default(),
@@ -126,7 +133,7 @@ impl MysionApp {
             None => {
                 let id = store::now() * 1000 + (self.data.chats.len() as u64 % 1000);
                 let title: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect();
-                self.data.chats.insert(0, Chat { id, title, messages: vec![], updated: store::now() });
+                self.data.chats.insert(0, Chat { id, title, messages: vec![], updated: store::now(), titled: false });
                 self.current = Some(id);
                 id
             }
@@ -148,6 +155,7 @@ impl MysionApp {
         self.scroll_to_bottom = true;
         self.persist();
         api::spawn(ctx.clone(), id, request, cancel, self.tx.clone());
+        ctx.request_repaint();
     }
 
     fn regenerate(&mut self, ctx: &egui::Context) {
@@ -164,8 +172,15 @@ impl MysionApp {
         }
     }
 
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok((id, ev)) = self.rx.try_recv() {
+            if let Event::Title(t) = ev {
+                if let Some(c) = self.chat_mut(id) {
+                    c.title = t;
+                }
+                self.persist();
+                continue;
+            }
             let active = self.streaming.as_ref().is_some_and(|s| s.chat_id == id);
             if !active {
                 continue;
@@ -178,11 +193,20 @@ impl MysionApp {
                 }
                 Event::Done => {
                     self.streaming = None;
+                    let mut want_title = None;
                     if let Some(c) = self.chat_mut(id) {
                         c.updated = store::now();
+                        if !c.titled && c.messages.len() == 2 {
+                            c.titled = true;
+                            want_title = Some((c.messages[0].text.clone(), c.messages[1].text.clone()));
+                        }
                     }
                     self.persist();
+                    if let Some((user, answer)) = want_title {
+                        api::spawn_title(ctx.clone(), id, user, answer, self.tx.clone());
+                    }
                 }
+                Event::Title(_) => {}
                 Event::Error(e) => {
                     self.streaming = None;
                     self.reveal_chat = None;
@@ -200,8 +224,8 @@ impl MysionApp {
 }
 
 impl eframe::App for MysionApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_events();
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -234,6 +258,12 @@ impl eframe::App for MysionApp {
         CentralPanel::default()
             .frame(Frame::new().fill(c.bg))
             .show(ui, |ui| self.conversation(ui, &c));
+
+        // Background threads can't always wake the Android event loop, so poll while a reply is
+        // streaming or being typed out; otherwise the screen only updates on the next touch.
+        if self.streaming.is_some() || self.reveal_chat.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
 
         if !wide && self.drawer {
             self.drawer_overlay(&ctx, &c);
@@ -498,7 +528,7 @@ impl MysionApp {
             .auto_shrink([false, false])
             .stick_to_bottom(true);
         if stick {
-            area = area.vertical_scroll_offset(f32::MAX);
+            area = area.vertical_scroll_offset(1.0e7);
         }
         area.show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -631,7 +661,7 @@ impl MysionApp {
                 .inner_margin(Margin { left: 16, right: 10, top: 10, bottom: 8 })
                 .show(ui, |ui| {
                     ui.set_width(width - 28.0);
-                    ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    let edit = ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                         ui.add(
                             TextEdit::multiline(&mut self.input)
                                 .id(input_id)
@@ -640,8 +670,13 @@ impl MysionApp {
                                 .desired_width(f32::INFINITY)
                                 .frame(Frame::NONE)
                                 .font(egui::TextStyle::Body),
-                        );
+                        )
                     });
+                    // Text typed on the on-screen keyboard arrives outside egui's input events, so
+                    // keep polling while the box has focus to show it right away.
+                    if edit.inner.has_focus() {
+                        ctx.request_repaint_after(Duration::from_millis(33));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let enabled = busy || (!self.input.trim().is_empty() && !limit_hit);
                         let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());

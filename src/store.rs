@@ -44,6 +44,9 @@ pub struct Chat {
     pub title: String,
     pub messages: Vec<Msg>,
     pub updated: u64,
+    /// An AI-written title has been requested/applied for this chat.
+    #[serde(default)]
+    pub titled: bool,
 }
 
 /// Messages a user may send per calendar month (UTC). Tracked on-device.

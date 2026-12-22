@@ -27,6 +27,8 @@ pub enum Event {
     Token(String),
     Done,
     Error(String),
+    /// An AI-generated chat title.
+    Title(String),
 }
 
 /// Credentials are baked in at build time (GitHub Actions secrets), never entered by users.
@@ -72,6 +74,20 @@ pub fn spawn(
     });
 }
 
+fn endpoint(account_id: &str, model: &str) -> String {
+    let base = std::env::var("MYSION_API_BASE").unwrap_or_else(|_| "https://api.cloudflare.com/client/v4".into());
+    format!("{base}/accounts/{account_id}/ai/run/{model}")
+}
+
+fn agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .build()
+        .into()
+}
+
 fn run(req: &Request, cancel: &AtomicBool, send: &dyn Fn(Event)) -> Result<(), String> {
     let (account_id, token) = credentials().ok_or_else(|| {
         "This build has no Cloudflare credentials. Add CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN as GitHub secrets and rebuild.".to_string()
@@ -85,18 +101,8 @@ fn run(req: &Request, cancel: &AtomicBool, send: &dyn Fn(Event)) -> Result<(), S
         messages.push(json!({"role": if *user { "user" } else { "assistant" }, "content": text}));
     }
 
-    let base = std::env::var("MYSION_API_BASE").unwrap_or_else(|_| "https://api.cloudflare.com/client/v4".into());
-    let url = format!(
-        "{base}/accounts/{}/ai/run/{}",
-        account_id,
-        req.model
-    );
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(300)))
-        .build()
-        .into();
+    let url = endpoint(&account_id, &req.model);
+    let agent = agent(300);
 
     let resp = agent
         .post(&url)
@@ -148,6 +154,68 @@ fn run(req: &Request, cancel: &AtomicBool, send: &dyn Fn(Event)) -> Result<(), S
     Ok(())
 }
 
+/// Ask a small, fast model for a short chat title. Sends `Event::Title` on success; failures are silent
+/// (the chat keeps its fallback title).
+pub fn spawn_title(
+    ctx: eframe::egui::Context,
+    chat_id: u64,
+    user: String,
+    answer: String,
+    tx: Sender<(u64, Event)>,
+) {
+    std::thread::spawn(move || {
+        if let Some(t) = fetch_title(&user, &answer) {
+            let _ = tx.send((chat_id, Event::Title(t)));
+            ctx.request_repaint();
+        }
+    });
+}
+
+fn fetch_title(user: &str, answer: &str) -> Option<String> {
+    let (account_id, token) = credentials()?;
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cut = |s: &str| s.chars().take(300).collect::<String>();
+    let body = json!({
+        "messages": [
+            {"role": "system", "content": "Reply with ONLY a short title (2 to 5 words, no quotes, no trailing punctuation) that summarizes this conversation."},
+            {"role": "user", "content": format!("User: {}\nAssistant: {}", cut(user), cut(answer))}
+        ],
+        "max_tokens": 24
+    });
+    let resp = agent(30)
+        .post(&endpoint(&account_id, MODELS[1].0))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(body)
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut text = String::new();
+    resp.into_body().into_reader().read_to_string(&mut text).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let raw = v["result"]["response"]
+        .as_str()
+        .or_else(|| v["result"]["choices"][0]["message"]["content"].as_str())?;
+    clean_title(raw)
+}
+
+/// First line, without quotes / markdown / trailing punctuation, capped at 40 chars.
+pub fn clean_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.trim_start_matches(|c: char| c == '#' || c == '*' || c.is_whitespace());
+    let line = line.strip_prefix("Title:").map(str::trim).unwrap_or(line);
+    let line = line.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '“' | '”' | '.' | '!' | ':') || c.is_whitespace());
+    if line.is_empty() {
+        return None;
+    }
+    let mut t: String = line.chars().take(40).collect();
+    if line.chars().count() > 40 {
+        t = t.trim_end().to_owned() + "...";
+    }
+    Some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +223,14 @@ mod tests {
     use std::sync::mpsc::channel;
 
     /// Spins up a fake Cloudflare endpoint and checks that tokens stream through.
+    #[test]
+    fn titles_are_cleaned() {
+        assert_eq!(clean_title("\"Borrow Checker Basics\"\n\nextra").as_deref(), Some("Borrow Checker Basics"));
+        assert_eq!(clean_title("Title: Weekly plan.").as_deref(), Some("Weekly plan"));
+        assert_eq!(clean_title("  ").as_deref(), None);
+        assert!(clean_title(&"word ".repeat(30)).unwrap().ends_with("..."));
+    }
+
     #[test]
     fn streams_tokens_from_sse() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
