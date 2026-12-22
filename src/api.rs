@@ -559,6 +559,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::sync::mpsc::channel;
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Spins up a fake Cloudflare endpoint and checks that tokens stream through.
     #[test]
@@ -571,6 +572,7 @@ mod tests {
 
     #[test]
     fn streams_tokens_from_sse() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -636,6 +638,7 @@ mod tests {
 
     #[test]
     fn reads_attached_image_and_generates_images() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("mysion_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("a.png");

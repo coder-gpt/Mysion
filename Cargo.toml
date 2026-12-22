@@ -23,6 +23,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 log = "0.4"
 base64 = "0.22"
 jni = "0.21"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+getrandom = "0.2"
 egui_extras = { version = "0.38", default-features = false, features = ["file", "image", "webp"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 

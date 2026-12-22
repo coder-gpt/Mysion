@@ -13,6 +13,7 @@ use eframe::egui::{
 
 use crate::{
     agent::{self, Action},
+    auth,
     api::{self, Event, Job, Turn, MODELS},
     ime, markdown, media, platform,
     store::{self, Account, Attachment, Chat, Data, Msg, IMAGE_LIMIT, MEMORY_LIMIT, MONTHLY_LIMIT, VIDEO_LIMIT},
@@ -75,6 +76,11 @@ pub struct MysionApp {
     reveal_chat: Option<u64>,
     shown: f32,
     ime: ime::Bridge,
+    ime_email: ime::Bridge,
+    ime_pass: ime::Bridge,
+    form_email: String,
+    form_pass: String,
+    form_signup: bool,
     /// Keyboard height in points (smoothed) and whether it was open last frame.
     ime_h: f32,
     ime_open: bool,
@@ -116,6 +122,11 @@ impl MysionApp {
             reveal_chat: None,
             shown: 0.0,
             ime: ime::Bridge::default(),
+            ime_email: ime::Bridge::default(),
+            ime_pass: ime::Bridge::default(),
+            form_email: String::new(),
+            form_pass: String::new(),
+            form_signup: false,
             ime_h: 0.0,
             ime_open: false,
             poll_until: None,
@@ -630,16 +641,16 @@ impl eframe::App for MysionApp {
         }
         let c = self.colors();
 
+        // Keyboard: lift the composer above it (smoothly).
+        let target = platform::ime_height_px() / ctx.pixels_per_point();
+        self.ime_h = ctx.animate_value_with_time(Id::new("ime_h"), target, 0.12);
+
         if self.screen == Screen::Login {
             CentralPanel::default().frame(Frame::new().fill(c.bg)).show(ui, |ui| self.login_screen(ui, &c));
             return;
         }
 
         let wide = ui.available_width() >= WIDE;
-
-        // Keyboard: lift the composer above it (smoothly).
-        let target = platform::ime_height_px() / ctx.pixels_per_point();
-        self.ime_h = ctx.animate_value_with_time(Id::new("ime_h"), target, 0.12);
         let open = target > 1.0;
         if open != self.ime_open {
             self.ime_open = open;
@@ -1101,7 +1112,8 @@ impl MysionApp {
         let input_id = Id::unique("chat_input");
         let mut submit = false;
         let limit_hit = self.data.limit_reached();
-        self.ime.sync(&mut self.input);
+        let focused = ui.memory(|m| m.has_focus(input_id));
+        self.ime.sync(&mut self.input, focused, ime::Kind::Chat);
 
         // Desktop: Enter sends, Shift+Enter inserts a newline. On touch devices Enter is a newline.
         #[cfg(not(target_os = "android"))]
@@ -1301,7 +1313,7 @@ impl MysionApp {
                     }
                 });
                 ui.add_space(6.0);
-                let label = if self.account.guest { "Sign in with Google" } else { "Sign out" };
+                let label = if self.account.guest { "Sign in or create account" } else { "Sign out" };
                 if ui.add(Button::new(label).min_size(vec2(w - 32.0, 38.0))).clicked() {
                     out = true;
                 }
@@ -1527,7 +1539,7 @@ impl MysionApp {
         let w = (ui.available_width() - 48.0).clamp(240.0, 360.0);
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.18).max(48.0));
+                ui.add_space(if self.ime_h > 1.0 { 12.0 } else { (ui.available_height() * 0.18).max(48.0) });
                 let (rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
                 for (r, a) in [(56.0, 10u8), (44.0, 16), (34.0, 24)] {
                     ui.painter().circle_filled(rect.center(), r, c.accent.gamma_multiply(a as f32 / 255.0));
@@ -1583,11 +1595,47 @@ impl MysionApp {
                         ui.add(egui::Label::new(RichText::new(&self.login_error).color(c.danger).size(14.0)).wrap());
                     });
                 }
+                if !self.signing_in {
+                    ui.add_space(18.0);
+                    ui.label(RichText::new("or use an email").size(13.5).color(c.muted));
+                    ui.add_space(8.0);
+                    let email_id = Id::new("login_email");
+                    let pass_id = Id::new("login_pass");
+                    let (ef, pf) = ui.memory(|m| (m.has_focus(email_id), m.has_focus(pass_id)));
+                    self.ime_email.sync(&mut self.form_email, ef, ime::Kind::Email);
+                    self.ime_pass.sync(&mut self.form_pass, pf, ime::Kind::Password);
+                    let e = ui.add(TextEdit::singleline(&mut self.form_email).id(email_id).hint_text("Email").desired_width(w).margin(Margin::symmetric(14, 12)));
+                    ui.add_space(6.0);
+                    let pw = ui.add(TextEdit::singleline(&mut self.form_pass).id(pass_id).password(true).hint_text("Password").desired_width(w).margin(Margin::symmetric(14, 12)));
+                    if e.has_focus() || pw.has_focus() {
+                        ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    }
+                    ui.add_space(10.0);
+                    let label = if self.form_signup { "Create account" } else { "Sign in" };
+                    let go = Button::new(RichText::new(label).size(16.5).strong().color(c.accent_ink)).fill(c.accent).corner_radius(CornerRadius::same(27)).min_size(vec2(w, 50.0));
+                    let enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add(go).clicked() || enter {
+                        let r = if self.form_signup { auth::create(&self.form_email, &self.form_pass) } else { auth::login(&self.form_email, &self.form_pass) };
+                        match r {
+                            Ok(acc) => {
+                                self.form_pass.clear();
+                                self.enter(acc);
+                            }
+                            Err(e) => self.login_error = e,
+                        }
+                    }
+                    let switch = if self.form_signup { "Already have an account? Sign in" } else { "New here? Create an account" };
+                    if ui.add(Button::new(RichText::new(switch).size(14.0).color(c.accent)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                        self.form_signup = !self.form_signup;
+                        self.login_error.clear();
+                    }
+                }
                 ui.add_space(26.0);
                 ui.scope(|ui| {
                     ui.set_max_width(w);
-                    ui.add(egui::Label::new(RichText::new("Signing in keeps your chats and memories separate for each Google account on this device.").size(12.5).color(c.muted)).wrap());
+                    ui.add(egui::Label::new(RichText::new("Accounts are stored only on this phone: there is no password reset. Signing in keeps your chats and memories separate for each account on this device.").size(12.5).color(c.muted)).wrap());
                 });
+                ui.add_space(self.ime_h + 24.0);
             });
         });
     }

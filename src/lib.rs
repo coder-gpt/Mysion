@@ -1,6 +1,7 @@
 //! Mysion - AI chat app (egui). The same code runs on desktop and Android.
 mod agent;
 mod api;
+mod auth;
 mod app;
 mod ime;
 mod markdown;

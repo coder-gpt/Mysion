@@ -26,8 +26,33 @@ pub fn init(app: &AndroidApp) {
     );
 }
 
+/// Which keyboard layout the focused field wants.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Chat,
+    Email,
+    Password,
+}
+
+/// Switch the keyboard layout (email keys, no autocorrect for passwords, ...).
+#[cfg(target_os = "android")]
+pub fn set_kind(kind: Kind) {
+    let Some(app) = APP.get() else { return };
+    let bits = match kind {
+        Kind::Chat => InputType::TYPE_CLASS_TEXT | InputType::TYPE_TEXT_FLAG_CAP_SENTENCES | InputType::from_bits_retain(0x0002_0000),
+        Kind::Email => InputType::from_bits_retain(0x0000_0021),
+        Kind::Password => InputType::from_bits_retain(0x0000_0081),
+    };
+    app.set_ime_editor_info(bits, TextInputAction::None, ImeOptions::empty());
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn set_kind(_kind: Kind) {}
+
 #[derive(Default)]
 pub struct Bridge {
+    /// This field had keyboard focus last frame.
+    active: bool,
     /// The text both sides agreed on at the last sync.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last: String,
@@ -36,8 +61,21 @@ pub struct Bridge {
 impl Bridge {
     /// Call once per frame before drawing the text box.
     #[cfg(target_os = "android")]
-    pub fn sync(&mut self, buf: &mut String) {
+    pub fn sync(&mut self, buf: &mut String, focused: bool, kind: Kind) {
         let Some(app) = APP.get() else { return };
+        if !focused {
+            self.active = false;
+            return;
+        }
+        if !self.active {
+            // Focus just arrived: hand this field's text to the keyboard.
+            self.active = true;
+            set_kind(kind);
+            let end = buf.encode_utf16().count();
+            app.set_text_input_state(TextInputState { text: buf.clone(), selection: TextSpan { start: end, end }, compose_region: None });
+            self.last = buf.clone();
+            return;
+        }
         let state = app.text_input_state();
         if state.text != self.last {
             // The keyboard changed the text (typing, deleting, autocorrect).
@@ -56,5 +94,5 @@ impl Bridge {
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn sync(&mut self, _buf: &mut String) {}
+    pub fn sync(&mut self, _buf: &mut String, _focused: bool, _kind: Kind) {}
 }
