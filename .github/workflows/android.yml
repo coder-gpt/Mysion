@@ -77,8 +77,11 @@ jobs:
           echo "KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
           echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
 
+      # Optional: GOOGLE_CLIENT_ID = the *Web application* OAuth client ID (enables Google sign-in).
       - name: Build APK
         working-directory: android
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
         run: gradle assembleRelease --no-daemon
 
       - uses: actions/upload-artifact@v4

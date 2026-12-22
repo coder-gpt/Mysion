@@ -34,6 +34,24 @@ If you change a secret, re-run the workflow so the new value is compiled in.
 > and rotate it if it leaks. For a public release, put a small Worker in front of Workers AI instead and ship
 > only its URL.
 
+## Google sign-in (optional)
+
+Without this the login screen still works with **Continue as guest**.
+
+1. Google Cloud Console -> create a project -> *APIs & Services -> OAuth consent screen* (External, add yourself as a test user).
+2. *Credentials -> Create OAuth client ID -> **Web application*** -> copy its Client ID.
+3. *Credentials -> Create OAuth client ID -> **Android***: package `dev.mysion.app`, SHA-1 of your signing key:
+   `keytool -list -v -keystore ~/mysion.jks -alias mysion` (use the SHA-1 line).
+4. Add a GitHub secret **`GOOGLE_CLIENT_ID`** with the *Web* client ID and re-run the workflow.
+
+Accounts only separate chats and memories per Google account on the device; nothing is synced to a server.
+
+## Features
+
+- Attach photos, videos and files with the **+** button. The AI reads images and files, sees 4 frames of a video, and can edit pictures.
+- Memory: the AI saves/forgets/recalls facts itself; manage them under **Memory**.
+- Image generation (20/month) and video generation (5/month); counted on the device, refunded if a job fails.
+
 ## Develop on desktop
 
 ```bash
