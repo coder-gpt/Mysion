@@ -1,6 +1,7 @@
 //! Mysion - AI chat app (egui). The same code runs on desktop and Android.
 mod api;
 mod app;
+mod ime;
 mod markdown;
 mod store;
 mod theme;
@@ -17,6 +18,7 @@ pub fn run(options: eframe::NativeOptions) -> eframe::Result {
 #[no_mangle]
 fn android_main(app: android_activity::AndroidApp) {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info));
+    ime::init(&app);
     if let Some(dir) = app.internal_data_path() {
         store::set_dir(dir);
     }

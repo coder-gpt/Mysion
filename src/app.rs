@@ -6,18 +6,20 @@ use std::sync::{
 
 use eframe::egui::{
     self, vec2, Align, Align2, Area, Button, CentralPanel, Color32, CornerRadius, Frame, Id, Layout, Margin, Order,
-    Panel, Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
+    Panel, pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
 };
 
 use crate::{
     api::{self, Event, MODELS},
-    markdown,
-    store::{self, Chat, Data, Msg},
+    ime, markdown,
+    store::{self, Chat, Data, Msg, MONTHLY_LIMIT},
     theme::{self, Colors},
 };
 
 const WIDE: f32 = 820.0;
 const COLUMN: f32 = 760.0;
+/// Extra room above the top bar on Android, where the app is full screen (camera cut-outs).
+const TOP_INSET: i8 = if cfg!(target_os = "android") { 18 } else { 8 };
 const SUGGESTIONS: &[(&str, &str)] = &[
     ("Explain the borrow checker", "Explain how Rust's borrow checker works, with a simple example"),
     ("Plan my week", "Help me plan a focused 5-day workweek for shipping a side project"),
@@ -43,6 +45,10 @@ pub struct MysionApp {
     rx: Receiver<(u64, Event)>,
     applied_light: Option<bool>,
     scroll_to_bottom: bool,
+    /// Chat whose newest reply is being typed out, and how many characters are visible so far.
+    reveal_chat: Option<u64>,
+    shown: f32,
+    ime: ime::Bridge,
 }
 
 impl MysionApp {
@@ -67,6 +73,9 @@ impl MysionApp {
             rx,
             applied_light: None,
             scroll_to_bottom: false,
+            reveal_chat: None,
+            shown: 0.0,
+            ime: ime::Bridge::default(),
         }
     }
 
@@ -94,6 +103,7 @@ impl MysionApp {
     }
 
     fn stop(&mut self) {
+        self.reveal_chat = None;
         if let Some(s) = self.streaming.take() {
             s.cancel.store(true, Ordering::Relaxed);
             // Drop the empty placeholder if nothing streamed in.
@@ -108,7 +118,7 @@ impl MysionApp {
 
     fn send(&mut self, ctx: &egui::Context, text: &str) {
         let text = text.trim();
-        if text.is_empty() || self.streaming.is_some() {
+        if text.is_empty() || self.streaming.is_some() || self.data.limit_reached() {
             return;
         }
         let id = match self.current {
@@ -129,6 +139,9 @@ impl MysionApp {
             chat.messages.push(Msg { user: false, text: String::new(), error: false });
             history
         };
+        self.data.count_message();
+        self.reveal_chat = Some(id);
+        self.shown = 0.0;
         let request = api::Request { model: self.data.settings.model.clone(), history: req };
         let cancel = Arc::new(AtomicBool::new(false));
         self.streaming = Some(Streaming { chat_id: id, cancel: cancel.clone() });
@@ -172,6 +185,7 @@ impl MysionApp {
                 }
                 Event::Error(e) => {
                     self.streaming = None;
+                    self.reveal_chat = None;
                     if let Some(m) = self.chat_mut(id).and_then(|c| c.messages.last_mut()) {
                         if m.text.is_empty() {
                             m.text = e;
@@ -208,7 +222,7 @@ impl eframe::App for MysionApp {
         }
 
         Panel::top("topbar")
-            .frame(Frame::new().fill(c.bg).inner_margin(Margin::symmetric(12, 8)))
+            .frame(Frame::new().fill(c.bg).inner_margin(Margin { left: 12, right: 12, top: TOP_INSET, bottom: 8 }))
             .show_separator_line(false)
             .show(ui, |ui| self.topbar(ui, &c, wide));
 
@@ -286,6 +300,22 @@ fn icon_button(ui: &mut Ui, icon: Icon, c: &Colors) -> egui::Response {
         }
     }
     resp
+}
+
+/// Three bouncing dots and a softly pulsing label while the reply hasn't started yet.
+fn thinking(ui: &mut Ui, c: &Colors) {
+    let t = ui.input(|i| i.time) as f32;
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(36.0, 24.0), Sense::hover());
+        for k in 0..3 {
+            let wave = ((t * 4.0) - k as f32 * 0.7).sin() * 0.5 + 0.5;
+            let center = pos2(rect.left() + 6.0 + k as f32 * 12.0, rect.center().y - 4.0 * wave);
+            ui.painter().circle_filled(center, 3.0 + 2.0 * wave, c.accent.gamma_multiply(0.35 + 0.65 * wave));
+        }
+        let glow = ((t * 2.2).sin() * 0.5 + 0.5) * 0.6 + 0.4;
+        ui.label(RichText::new("Thinking").italics().color(c.muted.gamma_multiply(glow)));
+    });
+    ui.ctx().request_repaint();
 }
 
 impl MysionApp {
@@ -442,9 +472,26 @@ impl MysionApp {
         let x = ((avail - col) / 2.0).max(0.0);
         let streaming = self.streaming.is_some();
         let stick = std::mem::take(&mut self.scroll_to_bottom);
-        let messages: Vec<Msg> = self.current_chat().map(|ch| ch.messages.clone()).unwrap_or_default();
+        let mut messages: Vec<Msg> = self.current_chat().map(|ch| ch.messages.clone()).unwrap_or_default();
         let last = messages.len().saturating_sub(1);
         let mut regenerate = false;
+
+        // Typewriter: reveal the newest reply gradually, faster the further behind we are.
+        let revealing = self.reveal_chat.is_some() && self.reveal_chat == self.current;
+        if revealing {
+            if let Some(m) = messages.last_mut().filter(|m| !m.user && !m.error) {
+                let total = m.text.chars().count() as f32;
+                let dt = ui.input(|i| i.stable_dt).min(0.1);
+                let speed = (45.0 + (total - self.shown).max(0.0) * 2.5).min(600.0);
+                self.shown = (self.shown + speed * dt).min(total);
+                m.text = m.text.chars().take(self.shown as usize).collect();
+                if self.shown >= total && !streaming {
+                    self.reveal_chat = None; // fully typed out
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        let typing = streaming || revealing;
 
         let mut area = ScrollArea::vertical()
             .id_salt(self.current.unwrap_or(0))
@@ -477,8 +524,8 @@ impl MysionApp {
                                 logo(ui, 26.0, c);
                                 ui.vertical(|ui| {
                                     ui.set_width(col - 38.0);
-                                    if m.text.is_empty() && streaming && i == last {
-                                        ui.label(RichText::new("Thinking...").color(c.accent).size(12.0));
+                                    if m.text.is_empty() && typing && i == last {
+                                        thinking(ui, c);
                                     } else if m.error {
                                         Frame::new()
                                             .stroke(Stroke::new(1.0, c.danger))
@@ -489,7 +536,7 @@ impl MysionApp {
                                     } else {
                                         markdown::render(ui, &m.text, c);
                                     }
-                                    if i == last && !streaming && !m.text.is_empty() {
+                                    if i == last && !typing && !m.text.is_empty() {
                                         ui.horizontal(|ui| {
                                             #[cfg(not(target_os = "android"))]
                                             if icon_button(ui, Icon::Copy, c).on_hover_text("Copy").clicked() {
@@ -557,6 +604,8 @@ impl MysionApp {
         let busy = self.streaming.is_some();
         let input_id = Id::unique("chat_input");
         let mut submit = false;
+        let limit_hit = self.data.limit_reached();
+        self.ime.sync(&mut self.input);
 
         // Desktop: Enter sends, Shift+Enter inserts a newline. On touch devices Enter is a newline.
         #[cfg(not(target_os = "android"))]
@@ -569,6 +618,12 @@ impl MysionApp {
 
         ui.vertical_centered(|ui| {
             ui.set_max_width(width);
+            let left = MONTHLY_LIMIT.saturating_sub(self.data.used());
+            if limit_hit {
+                ui.label(RichText::new(format!("You've used all {MONTHLY_LIMIT} messages for this month. The limit resets next month.")).color(c.danger).size(13.5));
+            } else if left <= 30 {
+                ui.label(RichText::new(format!("{left} messages left this month")).color(c.muted).size(13.0));
+            }
             Frame::new()
                 .fill(c.surface)
                 .stroke(Stroke::new(1.0, c.border))
@@ -588,7 +643,7 @@ impl MysionApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let enabled = busy || !self.input.trim().is_empty();
+                        let enabled = busy || (!self.input.trim().is_empty() && !limit_hit);
                         let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
                         let fill = if busy { c.strong } else if enabled { c.accent } else { c.accent.gamma_multiply(0.3) };
                         let ink = if busy { c.bg } else { c.accent_ink };
@@ -615,7 +670,7 @@ impl MysionApp {
                 });
         });
 
-        if submit && !busy {
+        if submit && !busy && !limit_hit {
             let text = std::mem::take(&mut self.input);
             self.send(&ctx, &text);
             #[cfg(not(target_os = "android"))]
@@ -637,6 +692,8 @@ impl MysionApp {
             .fixed_size([w, 0.0])
             .frame(Frame::window(&ctx.global_style()).corner_radius(CornerRadius::same(20)).inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
+                ui.label(format!("Usage this month: {} / {} messages", self.data.used(), MONTHLY_LIMIT));
+                ui.add_space(4.0);
                 ui.label("Model");
                 for (id, name, desc) in MODELS {
                     ui.radio_value(&mut self.draft.model, (*id).to_owned(), format!("{name} - {desc}"));
