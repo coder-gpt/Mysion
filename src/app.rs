@@ -1711,7 +1711,7 @@ impl MysionApp {
     fn begin_auth(&mut self, ctx: &egui::Context) {
         self.login_error.clear();
         if !mail::configured() {
-            self.login_error = "Email codes aren't set up in this build yet (the BREVO_API_KEY and BREVO_SENDER secrets are missing, see the docs). You can continue as a guest for now.".into();
+            self.login_error = "Email codes aren't set up in this build yet (the EmailJS secrets are missing, see the docs). You can continue as a guest for now.".into();
             return;
         }
         let checked = if self.form_signup {

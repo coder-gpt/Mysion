@@ -39,24 +39,38 @@
 <tr><td><code>CLOUDFLARE_API_TOKEN</code></td><td>API token with Workers AI access.</td></tr>
 <tr><td><code>BASE64_KEY</code></td><td>Your signing keystore, base64 encoded.</td></tr>
 <tr><td><code>BASE64_KEY_PASSWORD</code></td><td>The keystore password.</td></tr>
-<tr><td><code>BREVO_API_KEY</code></td><td>Brevo API key, used to email sign-in codes.</td></tr>
-<tr><td><code>BREVO_SENDER</code></td><td>The sender address you verified in Brevo.</td></tr>
+<tr><td><code>EMAILJS_SERVICE_ID</code></td><td>EmailJS service ID (the mailbox that sends the codes).</td></tr>
+<tr><td><code>EMAILJS_TEMPLATE_ID</code></td><td>EmailJS template ID.</td></tr>
+<tr><td><code>EMAILJS_PUBLIC_KEY</code></td><td>EmailJS public key.</td></tr>
+<tr><td><code>EMAILJS_PRIVATE_KEY</code></td><td>EmailJS private key (Account &rarr; API keys).</td></tr>
 </table>
-<p>Also turn on <b>Settings &rarr; Pages &rarr; Source: GitHub Actions</b> so the site and updates publish.</p>
+<p>The workflow publishes this site to the <code>gh-pages</code> branch. Turn it on once: <b>Settings &rarr; Pages &rarr; Source: Deploy from a branch &rarr; <code>gh-pages</code> / (root)</b>. The site then opens at <code>https://&lt;user&gt;.github.io/&lt;repo&gt;/</code>.</p>
 
-<h3>Email codes with Brevo (free, no domain needed)</h3>
+<h3>Email codes with EmailJS (free: 200 emails per month)</h3>
 <ol>
-<li>Create an account at <a href="https://www.brevo.com">brevo.com</a> (300 emails per day free).</li>
-<li><b>Senders, domains &amp; dedicated IPs &rarr; Senders &rarr; Add a sender</b>. Use an email you own and click the verification link Brevo sends.</li>
-<li><b>SMTP &amp; API &rarr; API keys &rarr; Generate a new API key</b>.</li>
-<li>Add the key as <code>BREVO_API_KEY</code> and the sender address as <code>BREVO_SENDER</code>. Re-run the workflow.</li>
+<li>Create an account at <a href="https://www.emailjs.com">emailjs.com</a>.</li>
+<li><b>Email Services &rarr; Add new service</b> (Gmail, Outlook, ...) and connect a mailbox. Copy the <b>Service ID</b>.</li>
+<li><b>Email Templates &rarr; Create new template</b>. Set <b>To Email</b> to <code>{{to_email}}</code>, the subject to <code>{{code}} is your Mysion code</code>, and the body to something like <code>Your Mysion code is {{code}}. It expires in 10 minutes.</code> Save and copy the <b>Template ID</b>.</li>
+<li><b>Account &rarr; General</b>: copy the <b>Public Key</b>. <b>Account &rarr; API keys</b>: copy the <b>Private Key</b>.</li>
+<li><b>Account &rarr; Security</b>: turn on <b>Allow EmailJS API for non-browser applications</b> (the app is not a web page, so this is required).</li>
+<li>Add the four values as the GitHub secrets above and re-run the workflow.</li>
 </ol>
-<div class="note">The keys are compiled into the app so it can send mail and call Cloudflare without a server. Anyone who unpacks the APK can extract them, so use keys you can rotate, keep the Cloudflare token limited to Workers AI, and watch your Brevo quota. Codes sometimes land in spam.</div>
+<div class="note">The keys are compiled into the app so it can send mail and call Cloudflare without a server. Anyone who unpacks the app can extract them, so use keys you can rotate, keep the Cloudflare token limited to Workers AI, and watch your EmailJS quota. Codes sometimes land in spam.</div>
+
+<h2>Publishing to Google Play</h2>
+<p>Every build also produces an <b>Android App Bundle</b> (<code>Mysion-play-bundle</code> artifact on the workflow run). It is signed with your key, which you register with Play as the <i>upload key</i> (Play App Signing).</p>
+<ol>
+<li>Create a Google Play developer account and a new app with package name <code>dev.mysion.app</code>.</li>
+<li>Upload the <code>.aab</code> to an internal or production release.</li>
+<li>Privacy policy URL: <code>https://&lt;user&gt;.github.io/&lt;repo&gt;/privacy.html</code>. Fill in the Data safety form to match that page (chats sent to Cloudflare Workers AI, email address sent to EmailJS to deliver codes, everything else on the device).</li>
+</ol>
+<p>The Play build turns the self-updater off (Google Play does not allow apps to update themselves outside Play) and does not request the install-packages permission. The website APK keeps the updater. Both builds share the same package name and signing key, so a phone can only have one of them installed at a time.</p>
+<div class="note">Play also requires apps that generate AI content to let people report offensive output, and the app needs a content rating, a target-audience declaration, and screenshots. New personal developer accounts must run a closed test with testers before going to production. Check Google's current requirements when you submit.</div>
 
 <h2>Troubleshooting</h2>
 <table>
-<tr><th>"Email codes aren't set up"</th><td>The two Brevo secrets are missing from the build.</td></tr>
-<tr><td><b>No email arrives</b></td><td>Check spam. Confirm the sender is verified in Brevo.</td></tr>
+<tr><th>"Email codes aren't set up"</th><td>The EmailJS secrets are missing from the build.</td></tr>
+<tr><td><b>No email arrives</b></td><td>Check spam. Check the EmailJS template's To Email is <code>{{to_email}}</code> and that non-browser API access is allowed.</td></tr>
 <tr><td><b>Image editing fails with 402</b></td><td>Editing uses a partner model that needs prepaid credits (Cloudflare dashboard &rarr; AI Gateway). Normal image creation does not.</td></tr>
 <tr><td><b>Update says "Allow Mysion to install apps"</b></td><td>Turn on <i>Allow from this source</i> on the settings page that opens, then tap Update again.</td></tr>
 <tr><td><b>Update won't install</b></td><td>Android refuses updates signed with a different key. Always build with the same <code>BASE64_KEY</code>.</td></tr>

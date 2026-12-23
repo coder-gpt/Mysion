@@ -36,23 +36,15 @@ If you change a secret, re-run the workflow so the new value is compiled in.
 
 ## Email codes (sign-in)
 
-Sign-up and sign-in email a 6-digit code through [Brevo](https://www.brevo.com) (free, no domain needed):
+Sign-up and sign-in email a 6-digit code through [EmailJS](https://www.emailjs.com) (free tier). Create an email service and a template (To Email `{{to_email}}`, body uses `{{code}}`), allow *non-browser applications* under Account -> Security, then add the GitHub secrets `EMAILJS_SERVICE_ID`, `EMAILJS_TEMPLATE_ID`, `EMAILJS_PUBLIC_KEY`, `EMAILJS_PRIVATE_KEY`. Full steps: the site's docs page. Without them the app still works as a guest.
 
-1. Create a Brevo account, then *Senders -> Add a sender* (an email you own) and click the verification link.
-2. *SMTP & API -> API keys -> Generate*.
-3. Add GitHub secrets **`BREVO_API_KEY`** (the key) and **`BREVO_SENDER`** (the verified sender address), then re-run the workflow.
+## Website, updates and Google Play
 
-Without them the app still works as a guest. Accounts are stored only on the phone (no password reset).
+Every push to `main` builds the app and force-pushes the website (`site/` + `version/android` + the signed APK) to the **`gh-pages`** branch. Turn it on once: **Settings -> Pages -> Deploy from a branch -> `gh-pages` / (root)**. The site opens at `https://<user>.github.io/<repo>/`.
 
-## Website and automatic updates
-
-Every push to `main` builds the app and publishes a GitHub Pages site (`site/`) with:
-
-- `/` download page and `/docs.html`
-- `/version/android` - the current version number (`0.3.<run number>`)
-- `/assets/mysion-universal-arm.apk` - the signed app
-
-Turn it on once: **Settings -> Pages -> Source: GitHub Actions**. The app checks `version/android` when it starts; if it differs from the installed version it shows an **Update** bar that downloads the APK and opens the Android installer. Updates only install over the same signing key.
+- `/version/android` - current version (`0.3.<run number>`); `/assets/mysion-universal-arm.apk` - the signed app.
+- The website build (`sideload` flavor) checks `version/android` at start and shows an **Update** bar when it differs.
+- The workflow also builds a signed **Android App Bundle** (artifact `Mysion-play-bundle`, `play` flavor, no self-updater, no install permission) for Google Play. See the docs page for the Play checklist and `privacy.html` for the privacy policy URL.
 
 ## Features
 

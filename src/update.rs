@@ -44,7 +44,7 @@ fn fetch_latest() -> Option<String> {
 
 /// Ask the site for the newest version; sends `Event::UpdateInfo(version)` only when it differs.
 pub fn spawn_check(ctx: eframe::egui::Context, tx: Sender<(u64, Event)>) {
-    if current() == "dev" {
+    if current() == "dev" || crate::platform::is_store_build() {
         return;
     }
     std::thread::spawn(move || {

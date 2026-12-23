@@ -1,6 +1,6 @@
-//! Sends the sign-in code by email through Brevo's transactional API (free tier, works for any
-//! recipient once a single sender address is verified). The API key is compiled in from the
-//! GitHub secret `BREVO_API_KEY`; the sender address comes from `BREVO_SENDER`.
+//! Sends the sign-in code by email through EmailJS (https://www.emailjs.com). The IDs/keys are
+//! compiled in from the GitHub secrets EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, EMAILJS_PUBLIC_KEY
+//! and (recommended) EMAILJS_PRIVATE_KEY. The template receives `to_email` and `code`.
 use std::{io::Read, sync::mpsc::Sender, time::Duration};
 
 use serde_json::{json, Value};
@@ -15,8 +15,20 @@ fn setting(built: Option<&'static str>, name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn config() -> Option<(String, String)> {
-    Some((setting(option_env!("BREVO_API_KEY"), "BREVO_API_KEY")?, setting(option_env!("BREVO_SENDER"), "BREVO_SENDER")?))
+struct Config {
+    service: String,
+    template: String,
+    public_key: String,
+    private_key: Option<String>,
+}
+
+fn config() -> Option<Config> {
+    Some(Config {
+        service: setting(option_env!("EMAILJS_SERVICE_ID"), "EMAILJS_SERVICE_ID")?,
+        template: setting(option_env!("EMAILJS_TEMPLATE_ID"), "EMAILJS_TEMPLATE_ID")?,
+        public_key: setting(option_env!("EMAILJS_PUBLIC_KEY"), "EMAILJS_PUBLIC_KEY")?,
+        private_key: setting(option_env!("EMAILJS_PRIVATE_KEY"), "EMAILJS_PRIVATE_KEY"),
+    })
 }
 
 pub fn configured() -> bool {
@@ -39,30 +51,26 @@ pub fn spawn_send(ctx: eframe::egui::Context, email: String, code: String, tx: S
 }
 
 fn send(email: &str, code: &str) -> Result<(), String> {
-    let (key, sender) = config().ok_or("Email isn't set up in this build.")?;
+    let cfg = config().ok_or("Email isn't set up in this build.")?;
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let base = std::env::var("MYSION_MAIL_BASE").unwrap_or_else(|_| "https://api.brevo.com".into());
+    let base = std::env::var("MYSION_MAIL_BASE").unwrap_or_else(|_| "https://api.emailjs.com".into());
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    let body = json!({
-        "sender": {"name": "Mysion", "email": sender},
-        "to": [{"email": email}],
-        "subject": format!("{code} is your Mysion code"),
-        "textContent": format!("Your Mysion verification code is {code}\n\nIt expires in 10 minutes. If you didn't try to sign in to Mysion, you can ignore this email."),
-        "htmlContent": format!(
-            "<div style=\"font-family:Arial,sans-serif;max-width:420px;margin:auto;padding:24px\">\
-             <h2 style=\"margin:0 0 8px\">Mysion</h2><p>Your verification code is</p>\
-             <p style=\"font-size:34px;font-weight:700;letter-spacing:6px;margin:12px 0\">{code}</p>\
-             <p style=\"color:#666\">It expires in 10 minutes. If you didn't try to sign in to Mysion, you can ignore this email.</p></div>"),
+    let mut body = json!({
+        "service_id": cfg.service,
+        "template_id": cfg.template,
+        "user_id": cfg.public_key,
+        "template_params": {"to_email": email, "email": email, "code": code, "app_name": "Mysion"},
     });
+    if let Some(k) = cfg.private_key {
+        body["accessToken"] = Value::String(k);
+    }
     let resp = agent
-        .post(&format!("{base}/v3/smtp/email"))
-        .header("api-key", &key)
-        .header("accept", "application/json")
+        .post(&format!("{base}/api/v1.0/email/send"))
         .send_json(body)
         .map_err(|e| format!("Could not reach the email service: {e}"))?;
     let status = resp.status();
@@ -71,8 +79,8 @@ fn send(email: &str, code: &str) -> Result<(), String> {
     if status.is_success() {
         Ok(())
     } else {
-        let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().map(str::to_owned)).unwrap_or(text);
-        Err(format!("The email could not be sent ({}): {}", status.as_u16(), msg.chars().take(200).collect::<String>()))
+        let hint = if text.contains("non-browser") { " Turn on \"Allow EmailJS API for non-browser applications\" in your EmailJS account security settings." } else { "" };
+        Err(format!("The email could not be sent ({}): {}{hint}", status.as_u16(), text.chars().take(200).collect::<String>()))
     }
 }
 
@@ -91,7 +99,7 @@ mod tests {
     }
 
     #[test]
-    fn sends_through_brevo_api() {
+    fn sends_through_emailjs_api() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
@@ -103,19 +111,23 @@ mod tests {
                 let n = s.read(&mut buf).unwrap();
                 got.extend_from_slice(&buf[..n]);
                 let t = String::from_utf8_lossy(&got).to_string();
-                if t.contains("\"htmlContent\"") && t.ends_with('}') || n == 0 {
+                if t.contains("\"template_params\"") && t.ends_with('}') || n == 0 {
                     break;
                 }
             }
             seen_tx.send(String::from_utf8_lossy(&got).to_string()).unwrap();
-            let _ = write!(s, "HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
         });
         std::env::set_var("MYSION_MAIL_BASE", format!("http://127.0.0.1:{port}"));
-        std::env::set_var("BREVO_API_KEY", "key123");
-        std::env::set_var("BREVO_SENDER", "noreply@example.com");
+        std::env::set_var("EMAILJS_SERVICE_ID", "service_x");
+        std::env::set_var("EMAILJS_TEMPLATE_ID", "template_y");
+        std::env::set_var("EMAILJS_PUBLIC_KEY", "pub123");
+        std::env::set_var("EMAILJS_PRIVATE_KEY", "priv456");
         send("me@example.com", "123456").unwrap();
         let req = seen_rx.recv().unwrap();
-        assert!(req.contains("/v3/smtp/email") && req.to_lowercase().contains("api-key: key123"));
-        assert!(req.contains("me@example.com") && req.contains("123456 is your Mysion code"));
+        assert!(req.contains("/api/v1.0/email/send"));
+        for want in ["service_x", "template_y", "pub123", "priv456", "me@example.com", "123456"] {
+            assert!(req.contains(want), "missing {want}");
+        }
     }
 }

@@ -1,9 +1,7 @@
 name: Build Android APK
 
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: write   # lets the workflow push the website to the gh-pages branch
 
 on:
   push:
@@ -30,7 +28,7 @@ jobs:
       - name: Prepare Android SDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
           echo "Using NDK at $ANDROID_NDK_HOME"
 
       - uses: dtolnay/rust-toolchain@stable
@@ -49,14 +47,24 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
-          BREVO_SENDER: ${{ secrets.BREVO_SENDER }}
+          EMAILJS_SERVICE_ID: ${{ secrets.EMAILJS_SERVICE_ID }}
+          EMAILJS_TEMPLATE_ID: ${{ secrets.EMAILJS_TEMPLATE_ID }}
+          EMAILJS_PUBLIC_KEY: ${{ secrets.EMAILJS_PUBLIC_KEY }}
+          EMAILJS_PRIVATE_KEY: ${{ secrets.EMAILJS_PRIVATE_KEY }}
+          # Google Play requires 16 KB aligned native libraries.
+          RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
           MYSION_VERSION: ${{ env.APP_VERSION }}
         run: >
           cargo ndk
           -t arm64-v8a -t armeabi-v7a
           -o android/app/src/main/jniLibs
           build --release --lib
+
+      - name: Check native library alignment
+        run: |
+          for f in android/app/src/main/jniLibs/*/libmysion.so; do
+            echo "$f: $(readelf -lW "$f" | awk '/LOAD/ {print $NF}' | sort -u | tr '\n' ' ')"
+          done
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -89,17 +97,18 @@ jobs:
           echo "KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
           echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
 
-      - name: Build APK
+      # sideload = APK for the website (self-updating); play = Android App Bundle for Google Play.
+      - name: Build APK and Play bundle
         working-directory: android
-        run: gradle assembleRelease --no-daemon
+        run: gradle assembleSideloadRelease bundlePlayRelease --no-daemon
 
-      # Publish the website, the version file and the APK on GitHub Pages (also what the app updates from).
       - name: Assemble site
         run: |
           mkdir -p _site/assets _site/version
           cp -r site/. _site/
-          cp android/app/build/outputs/apk/release/*.apk _site/assets/mysion-universal-arm.apk
+          cp android/app/build/outputs/apk/sideload/release/*.apk _site/assets/mysion-universal-arm.apk
           printf '%s' "$APP_VERSION" > _site/version/android
+          cp android/app/build/outputs/bundle/playRelease/*.aab "$RUNNER_TEMP/mysion-play.aab"
           ls -l _site _site/assets _site/version
 
       - uses: actions/upload-artifact@v4
@@ -107,18 +116,21 @@ jobs:
           name: Mysion-apk
           path: _site/assets/mysion-universal-arm.apk
 
-      - uses: actions/upload-pages-artifact@v3
-        if: github.event_name != 'pull_request'
+      - uses: actions/upload-artifact@v4
         with:
-          path: _site
+          name: Mysion-play-bundle
+          path: ${{ runner.temp }}/mysion-play.aab
 
-  deploy:
-    needs: apk
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
+      # Website + version file + APK go to their own branch (gh-pages). In the repo go to
+      # Settings -> Pages -> "Deploy from a branch" -> gh-pages / (root). The site then opens at
+      # https://<user>.github.io/<repo>/ with no /site in the address.
+      - name: Publish website to gh-pages
+        if: github.event_name != 'pull_request'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: _site
+          force_orphan: true
+          user_name: github-actions[bot]
+          user_email: 41898282+github-actions[bot]@users.noreply.github.com

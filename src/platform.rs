@@ -115,3 +115,8 @@ pub fn install_apk(path: &str) -> bool {
     })
     .unwrap_or(false)
 }
+
+/// True in the Google Play build, which must not update itself (Play does that).
+pub fn is_store_build() -> bool {
+    with_activity(|env, a| env.call_method(a, "isStoreBuild", "()Z", &[])?.z()).unwrap_or(false)
+}

@@ -103,6 +103,11 @@ public class MainActivity extends GameActivity {
     // Clipboard and app updates
     // ------------------------------------------------------------------------------------------
 
+    /** True in the Google Play flavor: no self-updating there (Play updates the app). */
+    public boolean isStoreBuild() {
+        return BuildConfig.STORE;
+    }
+
     public void copyText(String text) {
         runOnUiThread(() -> {
             android.content.ClipboardManager cm =

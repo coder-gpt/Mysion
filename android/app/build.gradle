@@ -4,15 +4,32 @@ plugins {
 
 android {
     namespace 'dev.mysion.app'
-    compileSdk 34
+    compileSdk 35
 
     defaultConfig {
         applicationId 'dev.mysion.app'
         minSdk 26
-        targetSdk 34
+        targetSdk 35
         // Set by the workflow so the app can compare itself with the website's version/android file.
         versionCode Integer.parseInt(System.getenv('APP_VERSION_CODE') ?: '1')
         versionName System.getenv('APP_VERSION') ?: '0.0.0-dev'
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    // sideload = the APK from the website (updates itself); play = the Google Play bundle.
+    flavorDimensions 'dist'
+    productFlavors {
+        sideload {
+            dimension 'dist'
+            buildConfigField 'boolean', 'STORE', 'false'
+        }
+        play {
+            dimension 'dist'
+            buildConfigField 'boolean', 'STORE', 'true'
+        }
     }
 
     // Release signing comes from the environment (set by the GitHub workflow from the
