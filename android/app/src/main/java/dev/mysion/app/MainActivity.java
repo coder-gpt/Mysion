@@ -16,6 +16,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.view.View;
 import android.view.Window;
 
@@ -29,13 +34,16 @@ import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.google.androidgamesdk.GameActivity;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -143,11 +151,484 @@ public class MainActivity extends GameActivity {
     }
 
     // ------------------------------------------------------------------------------------------
+    // Clipboard read, gallery, camera
+    // ------------------------------------------------------------------------------------------
+
+    private final ActivityResultLauncher<String[]> permLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), this::onPermissions);
+    private final ActivityResultLauncher<androidx.activity.result.PickVisualMediaRequest> photoPicker =
+            registerForActivityResult(new ActivityResultContracts.PickMultipleVisualMedia(20), this::onPicked);
+    private final ActivityResultLauncher<Uri> cameraLauncher =
+            registerForActivityResult(new ActivityResultContracts.TakePicture(), this::onCameraDone);
+    private File cameraFile;
+    private int pendingPerm = 0; // 1 = gallery, 2 = microphone
+
+    public String getClipboardText() {
+        final String[] out = {""};
+        final Object lock = new Object();
+        final boolean[] done = {false};
+        runOnUiThread(() -> {
+            try {
+                android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip().getItemCount() > 0) {
+                    CharSequence t = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+                    out[0] = t == null ? "" : t.toString();
+                }
+            } catch (Throwable ignored) {
+            }
+            synchronized (lock) {
+                done[0] = true;
+                lock.notifyAll();
+            }
+        });
+        synchronized (lock) {
+            long end = System.currentTimeMillis() + 1000;
+            while (!done[0] && System.currentTimeMillis() < end) {
+                try {
+                    lock.wait(100);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+        }
+        return out[0];
+    }
+
+    private boolean hasGalleryAccess() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return checkSelfPermission(android.Manifest.permission.READ_MEDIA_IMAGES) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        }
+        return checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void systemPhotoPicker() {
+        runOnUiThread(() -> {
+            try {
+                photoPicker.launch(new androidx.activity.result.PickVisualMediaRequest.Builder()
+                        .setMediaType(ActivityResultContracts.PickVisualMedia.ImageAndVideo.INSTANCE).build());
+            } catch (Throwable t) {
+                pickFiles();
+            }
+        });
+    }
+
+    private File galleryDir() {
+        File d = new File(getFilesDir(), "gallery");
+        d.mkdirs();
+        return d;
+    }
+
+    /** Returns true when the in-app gallery will be filled (gallery/index.json), false for the system picker. */
+    public boolean openGallery() {
+        File d = galleryDir();
+        new File(d, "index.json").delete();
+        new File(d, "error.txt").delete();
+        if (BuildConfig.STORE) {
+            systemPhotoPicker();
+            return false;
+        }
+        if (hasGalleryAccess()) {
+            io.execute(this::buildGalleryIndex);
+            return true;
+        }
+        pendingPerm = 1;
+        runOnUiThread(() -> permLauncher.launch(Build.VERSION.SDK_INT >= 33
+                ? new String[]{android.Manifest.permission.READ_MEDIA_IMAGES, android.Manifest.permission.READ_MEDIA_VIDEO}
+                : new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE}));
+        return true;
+    }
+
+    private void onPermissions(java.util.Map<String, Boolean> result) {
+        int what = pendingPerm;
+        pendingPerm = 0;
+        if (what == 1) {
+            if (hasGalleryAccess()) {
+                io.execute(this::buildGalleryIndex);
+            } else {
+                try {
+                    writeAtomic(new File(galleryDir(), "error.txt"), "Photo access was not allowed, so the phone's own photo picker opened instead.");
+                } catch (Exception ignored) {
+                }
+                systemPhotoPicker();
+            }
+        } else if (what == 2) {
+            boolean ok = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            if (ok) {
+                startRecognizer();
+            } else {
+                voiceState = "denied";
+            }
+        }
+    }
+
+    private void buildGalleryIndex() {
+        try {
+            File d = galleryDir();
+            JSONArray arr = new JSONArray();
+            java.util.HashSet<String> keep = new java.util.HashSet<>();
+            keep.add("index.json");
+            keep.add("error.txt");
+            String[] cols = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATE_ADDED};
+            Uri files = MediaStore.Files.getContentUri("external");
+            String[] fcols = {MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.DISPLAY_NAME,
+                    MediaStore.Files.FileColumns.MEDIA_TYPE, MediaStore.Files.FileColumns.DATE_ADDED};
+            String sel = MediaStore.Files.FileColumns.MEDIA_TYPE + "=? OR " + MediaStore.Files.FileColumns.MEDIA_TYPE + "=?";
+            String[] args = {String.valueOf(MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE), String.valueOf(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)};
+            try (Cursor c = getContentResolver().query(files, fcols, sel, args, MediaStore.Files.FileColumns.DATE_ADDED + " DESC")) {
+                int n = 0;
+                while (c != null && c.moveToNext() && n < 150) {
+                    long id = c.getLong(0);
+                    String name = c.getString(1);
+                    boolean video = c.getInt(2) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO;
+                    Uri uri = android.content.ContentUris.withAppendedId(
+                            video ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI : MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
+                    String tname = "t_" + (video ? "v" : "i") + id + ".jpg";
+                    File t = new File(d, tname);
+                    if (!t.exists()) {
+                        makeGalleryThumb(uri, video, id, t);
+                    }
+                    keep.add(tname);
+                    JSONObject o = new JSONObject();
+                    o.put("uri", uri.toString());
+                    o.put("kind", video ? "video" : "image");
+                    o.put("thumb", t.exists() ? t.getAbsolutePath() : "");
+                    o.put("name", name == null ? "" : name);
+                    arr.put(o);
+                    n++;
+                }
+            }
+            File[] all = d.listFiles();
+            if (all != null) {
+                for (File f : all) {
+                    if (!keep.contains(f.getName())) {
+                        f.delete();
+                    }
+                }
+            }
+            writeAtomic(new File(d, "index.json"), arr.toString());
+        } catch (Throwable t) {
+            try {
+                writeAtomic(new File(galleryDir(), "index.json"), "[]");
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void makeGalleryThumb(Uri uri, boolean video, long id, File out) {
+        Bitmap b = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                b = getContentResolver().loadThumbnail(uri, new android.util.Size(256, 256), null);
+            } else if (video) {
+                b = MediaStore.Video.Thumbnails.getThumbnail(getContentResolver(), id, MediaStore.Video.Thumbnails.MINI_KIND, null);
+            } else {
+                b = MediaStore.Images.Thumbnails.getThumbnail(getContentResolver(), id, MediaStore.Images.Thumbnails.MINI_KIND, null);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (b == null) {
+            return;
+        }
+        try {
+            int side = Math.min(b.getWidth(), b.getHeight());
+            Bitmap sq = Bitmap.createBitmap(b, (b.getWidth() - side) / 2, (b.getHeight() - side) / 2, side, side);
+            Bitmap fin = Bitmap.createScaledBitmap(sq, 256, 256, true);
+            try (OutputStream os = new FileOutputStream(out)) {
+                fin.compress(Bitmap.CompressFormat.JPEG, 80, os);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void importUris(String joined) {
+        if (joined == null || joined.isEmpty()) {
+            return;
+        }
+        final String[] parts = joined.split("\n");
+        io.execute(() -> {
+            for (String s : parts) {
+                try {
+                    if (!s.isEmpty()) {
+                        importOne(Uri.parse(s));
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    public void openCamera() {
+        runOnUiThread(() -> {
+            try {
+                File dir = new File(getFilesDir(), "camera");
+                dir.mkdirs();
+                cameraFile = new File(dir, "shot_" + System.currentTimeMillis() + ".jpg");
+                Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".files", cameraFile);
+                cameraLauncher.launch(uri);
+            } catch (Throwable t) {
+                cameraFile = null;
+            }
+        });
+    }
+
+    private void onCameraDone(Boolean ok) {
+        final File f = cameraFile;
+        cameraFile = null;
+        if (f == null) {
+            return;
+        }
+        if (ok == null || !ok || !f.exists() || f.length() == 0) {
+            f.delete();
+            return;
+        }
+        io.execute(() -> {
+            try {
+                importOne(FileProvider.getUriForFile(this, getPackageName() + ".files", f));
+            } catch (Throwable ignored) {
+            }
+            f.delete();
+        });
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Voice chat: Android speech recognition + text to speech
+    // ------------------------------------------------------------------------------------------
+
+    private volatile String voiceState = "idle";
+    private volatile String voicePartial = "";
+    private volatile String voiceFinal = "";
+    private volatile String voiceError = "";
+    private volatile float voiceRms = 0f;
+    private SpeechRecognizer recognizer;
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
+    private int retries = 0;
+    private int speakChunksLeft = 0;
+
+    public boolean isVoiceAvailable() {
+        return SpeechRecognizer.isRecognitionAvailable(this);
+    }
+
+    public void voiceStart() {
+        voiceState = "listening";
+        voicePartial = "";
+        voiceFinal = "";
+        voiceError = "";
+        retries = 0;
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            voiceState = "permission";
+            pendingPerm = 2;
+            runOnUiThread(() -> permLauncher.launch(new String[]{android.Manifest.permission.RECORD_AUDIO}));
+            return;
+        }
+        startRecognizer();
+    }
+
+    private void startRecognizer() {
+        voiceState = "listening";
+        runOnUiThread(() -> {
+            try {
+                if (recognizer != null) {
+                    recognizer.destroy();
+                }
+                recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                recognizer.setRecognitionListener(new RecognitionListener() {
+                    public void onReadyForSpeech(Bundle p) {}
+                    public void onBeginningOfSpeech() {}
+                    public void onRmsChanged(float rms) {
+                        voiceRms = Math.max(0f, Math.min(1f, (rms + 2f) / 12f));
+                    }
+                    public void onBufferReceived(byte[] b) {}
+                    public void onEndOfSpeech() {}
+                    public void onEvent(int t, Bundle b) {}
+                    public void onPartialResults(Bundle b) {
+                        ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (r != null && !r.isEmpty()) {
+                            voicePartial = r.get(0);
+                        }
+                    }
+                    public void onResults(Bundle b) {
+                        ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                        String t = r == null || r.isEmpty() ? "" : r.get(0);
+                        if (t.trim().isEmpty()) {
+                            restartOrFail(SpeechRecognizer.ERROR_NO_MATCH);
+                        } else {
+                            voiceFinal = t;
+                        }
+                    }
+                    public void onError(int code) {
+                        restartOrFail(code);
+                    }
+                });
+                Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                recognizer.startListening(i);
+            } catch (Throwable t) {
+                voiceError = "Speech recognition isn't working on this phone.";
+                voiceState = "error";
+            }
+        });
+    }
+
+    private void restartOrFail(int code) {
+        if (!"listening".equals(voiceState)) {
+            return;
+        }
+        if (code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            voiceState = "denied";
+        } else if ((code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                || code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) && retries < 6) {
+            retries++;
+            runOnUiThread(() -> {
+                try {
+                    if (recognizer != null) {
+                        recognizer.cancel();
+                    }
+                } catch (Throwable ignored) {
+                }
+                startRecognizer();
+            });
+        } else if (code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            voiceError = "I didn't hear anything. Tap Try again when you're ready.";
+            voiceState = "error";
+        } else if (code == SpeechRecognizer.ERROR_NETWORK || code == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) {
+            voiceError = "Speech recognition needs an internet connection.";
+            voiceState = "error";
+        } else {
+            voiceError = "I couldn't hear you (error " + code + "). Try again.";
+            voiceState = "error";
+        }
+    }
+
+    public void voiceSpeak(String text) {
+        voiceState = "speaking";
+        stopRecognizer();
+        final List<String> chunks = new ArrayList<>();
+        String rest = text == null ? "" : text;
+        while (rest.length() > 3500) {
+            int cut = rest.lastIndexOf(". ", 3500);
+            if (cut < 1000) cut = 3500;
+            chunks.add(rest.substring(0, cut + 1));
+            rest = rest.substring(cut + 1);
+        }
+        if (!rest.trim().isEmpty()) {
+            chunks.add(rest);
+        }
+        speakChunksLeft = chunks.size();
+        if (chunks.isEmpty()) {
+            voiceState = "idle";
+            return;
+        }
+        runOnUiThread(() -> {
+            if (tts == null) {
+                tts = new TextToSpeech(this, status -> {
+                    ttsReady = status == TextToSpeech.SUCCESS;
+                    if (ttsReady) {
+                        tts.setLanguage(Locale.getDefault());
+                        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                            public void onStart(String id) {}
+                            public void onDone(String id) { chunkFinished(); }
+                            public void onError(String id) { chunkFinished(); }
+                        });
+                        speakChunks(chunks);
+                    } else {
+                        voiceState = "idle";
+                    }
+                });
+            } else if (ttsReady) {
+                speakChunks(chunks);
+            } else {
+                voiceState = "idle";
+            }
+        });
+    }
+
+    private void speakChunks(List<String> chunks) {
+        int k = 0;
+        for (String c : chunks) {
+            Bundle b = new Bundle();
+            tts.speak(c, k == 0 ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD, b, "mysion_" + (k++));
+        }
+    }
+
+    private void chunkFinished() {
+        speakChunksLeft--;
+        if (speakChunksLeft <= 0 && "speaking".equals(voiceState)) {
+            voiceState = "idle";
+        }
+    }
+
+    public void voiceStopSpeaking() {
+        speakChunksLeft = 0;
+        voiceState = "idle";
+        runOnUiThread(() -> {
+            try {
+                if (tts != null) tts.stop();
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    private void stopRecognizer() {
+        runOnUiThread(() -> {
+            try {
+                if (recognizer != null) {
+                    recognizer.cancel();
+                    recognizer.destroy();
+                    recognizer = null;
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    public void voiceStop() {
+        voiceState = "idle";
+        voicePartial = "";
+        voiceFinal = "";
+        speakChunksLeft = 0;
+        stopRecognizer();
+        runOnUiThread(() -> {
+            try {
+                if (tts != null) tts.stop();
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    public String getVoiceState() { return voiceState; }
+    public String getVoicePartial() { return voicePartial; }
+    public String getVoiceError() { return voiceError; }
+    public float getVoiceLevel() { return voiceRms; }
+
+    public String takeVoiceFinal() {
+        String t = voiceFinal;
+        voiceFinal = "";
+        return t;
+    }
+
+    @Override
+    protected void onDestroy() {
+        try {
+            if (recognizer != null) recognizer.destroy();
+            if (tts != null) {
+                tts.stop();
+                tts.shutdown();
+            }
+        } catch (Throwable ignored) {
+        }
+        super.onDestroy();
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Attachments
     // ------------------------------------------------------------------------------------------
 
     public void pickFiles() {
-        runOnUiThread(() -> picker.launch(new String[]{"image/*", "video/*", "application/*", "text/*"}));
+        runOnUiThread(() -> picker.launch(new String[]{"*/*"}));
     }
 
     private void onPicked(List<Uri> uris) {

@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use jni::{
-    objects::{JObject, JValue},
+    objects::{JObject, JString, JValue, JValueOwned},
     JNIEnv, JavaVM,
 };
 use serde::Deserialize;
@@ -119,4 +119,127 @@ pub fn install_apk(path: &str) -> bool {
 /// True in the Google Play build, which must not update itself (Play does that).
 pub fn is_store_build() -> bool {
     with_activity(|env, a| env.call_method(a, "isStoreBuild", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+fn string_of(env: &mut JNIEnv, v: JValueOwned) -> jni::errors::Result<Option<String>> {
+    let obj = v.l()?;
+    if obj.is_null() {
+        return Ok(None);
+    }
+    let s: String = env.get_string(&JString::from(obj))?.into();
+    Ok(Some(s))
+}
+
+fn call_string(method: &str) -> Option<String> {
+    with_activity(|env, a| {
+        let r = env.call_method(a, method, "()Ljava/lang/String;", &[])?;
+        string_of(env, r)
+    })
+    .flatten()
+}
+
+fn call_void(method: &str) {
+    let _ = with_activity(|env, a| env.call_method(a, method, "()V", &[])?.v());
+}
+
+fn call_void_str(method: &str, arg: &str) {
+    let _ = with_activity(|env, a| {
+        let t = env.new_string(arg)?;
+        env.call_method(a, method, "(Ljava/lang/String;)V", &[JValue::Object(&t)])?.v()
+    });
+}
+
+/// Text on the system clipboard (Android only; desktop pastes arrive as egui paste events).
+pub fn clipboard_text() -> Option<String> {
+    call_string("getClipboardText").filter(|s| !s.is_empty())
+}
+
+// ---- attach: photos gallery, camera ----
+
+/// One picture / video in the custom gallery.
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct GalleryItem {
+    pub uri: String,
+    pub kind: String,
+    pub thumb: String,
+    pub name: String,
+}
+
+/// Start the photo gallery. Returns true when the in-app gallery will fill `gallery/index.json`
+/// (read it with `take_gallery`); false when the system photo picker was used instead.
+pub fn open_gallery() -> bool {
+    let d = store::dir().join("gallery");
+    let _ = std::fs::remove_file(d.join("index.json"));
+    let _ = std::fs::remove_file(d.join("error.txt"));
+    with_activity(|env, a| env.call_method(a, "openGallery", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+pub fn take_gallery() -> Option<Vec<GalleryItem>> {
+    let f = store::dir().join("gallery").join("index.json");
+    let items: Vec<GalleryItem> = serde_json::from_str(&std::fs::read_to_string(&f).ok()?).ok()?;
+    let _ = std::fs::remove_file(f);
+    Some(items)
+}
+
+/// Set when gallery access was refused (the system photo picker is opened instead).
+pub fn gallery_error() -> Option<String> {
+    let f = store::dir().join("gallery").join("error.txt");
+    let s = std::fs::read_to_string(&f).ok()?;
+    let _ = std::fs::remove_file(f);
+    Some(s.trim().to_owned())
+}
+
+/// Copy the chosen gallery items into the app (they appear via `take_inbox`).
+pub fn import_gallery(uris: &[String]) {
+    call_void_str("importUris", &uris.join("\n"));
+}
+
+pub fn open_camera() {
+    call_void("openCamera");
+}
+
+// ---- voice chat: speech recognition + text to speech (Android system services) ----
+
+pub fn voice_available() -> bool {
+    with_activity(|env, a| env.call_method(a, "isVoiceAvailable", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+pub fn voice_start() {
+    call_void("voiceStart");
+}
+
+pub fn voice_stop() {
+    call_void("voiceStop");
+}
+
+pub fn voice_speak(text: &str) {
+    call_void_str("voiceSpeak", text);
+}
+
+pub fn voice_stop_speaking() {
+    call_void("voiceStopSpeaking");
+}
+
+/// "idle", "listening", "permission", "speaking", "denied" or "error".
+pub fn voice_state() -> String {
+    call_string("getVoiceState").unwrap_or_else(|| "idle".into())
+}
+
+pub fn voice_partial() -> String {
+    call_string("getVoicePartial").unwrap_or_default()
+}
+
+/// The finished transcript, once (empty when there is none yet).
+pub fn voice_take_final() -> String {
+    call_string("takeVoiceFinal").unwrap_or_default()
+}
+
+pub fn voice_error() -> String {
+    call_string("getVoiceError").unwrap_or_default()
+}
+
+/// Microphone loudness 0..1 for the animation.
+pub fn voice_level() -> f32 {
+    with_activity(|env, a| env.call_method(a, "getVoiceLevel", "()F", &[])?.f()).unwrap_or(0.0).clamp(0.0, 1.0)
 }

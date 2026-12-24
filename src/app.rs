@@ -49,6 +49,92 @@ struct PendingAuth {
     sending: bool,
 }
 
+/// The in-app photo gallery (thumbnails come from Android's media store).
+struct Gallery {
+    /// None while Android is still building the list.
+    items: Option<Vec<platform::GalleryItem>>,
+    selected: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum VoicePhase {
+    Listening,
+    Thinking,
+    Speaking,
+    Problem,
+}
+
+/// An open voice chat.
+struct Voice {
+    phase: VoicePhase,
+    partial: String,
+    note: String,
+}
+
+/// Pasted text longer than this becomes a .txt attachment instead of filling the chat box.
+const LONG_PASTE_CHARS: usize = 2000;
+const LONG_PASTE_LINES: usize = 30;
+
+fn is_long(text: &str) -> bool {
+    text.chars().count() > LONG_PASTE_CHARS || text.lines().count() > LONG_PASTE_LINES
+}
+
+/// What was inserted between `old` and `new`, and the text without it.
+fn split_insert(old: &str, new: &str) -> (String, String) {
+    let o: Vec<char> = old.chars().collect();
+    let n: Vec<char> = new.chars().collect();
+    let mut p = 0;
+    while p < o.len() && p < n.len() && o[p] == n[p] {
+        p += 1;
+    }
+    let mut q = 0;
+    while q < o.len() - p && q < n.len() - p && o[o.len() - 1 - q] == n[n.len() - 1 - q] {
+        q += 1;
+    }
+    let inserted: String = n[p..n.len() - q].iter().collect();
+    let rest: String = n[..p].iter().chain(n[n.len() - q..].iter()).collect();
+    (inserted, rest)
+}
+
+/// Make a reply fit for reading aloud: no code, links or markdown symbols.
+fn speech_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_code = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if !in_code {
+                out.push_str("I've put some code in the chat. ");
+            }
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let mut l = line.trim().trim_start_matches(['#', '>', '-', '*']).trim().to_owned();
+        // [text](url) -> text
+        while let (Some(a), Some(b)) = (l.find("]("), l.find('[')) {
+            if b >= a {
+                break;
+            }
+            let Some(end) = l[a..].find(')') else { break };
+            let label = l[b + 1..a].to_owned();
+            l.replace_range(b..a + end + 1, &label);
+        }
+        let l: String = l
+            .split_whitespace()
+            .filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(['*', '`', '_', '#'], "");
+        if !l.is_empty() {
+            out.push_str(&l);
+            out.push(' ');
+        }
+    }
+    out.trim().to_owned()
+}
+
 enum UpdateState {
     None,
     Available(String),
@@ -113,6 +199,11 @@ pub struct MysionApp {
     toast: Option<(String, Instant)>,
     /// The current reply already used its one memory lookup.
     recall_used: bool,
+    input_id: Id,
+    /// Where the Paste / Select all menu is open (set by a long press on the chat box).
+    text_menu: Option<egui::Pos2>,
+    gallery: Option<Gallery>,
+    voice: Option<Voice>,
 }
 
 impl MysionApp {
@@ -159,6 +250,10 @@ impl MysionApp {
             update: UpdateState::None,
             toast: None,
             recall_used: false,
+            input_id: Id::NULL,
+            text_menu: None,
+            gallery: None,
+            voice: None,
         };
         // One-time wipe of all accounts, chats, memories and usage limits (this release starts fresh).
         store::reset_once("2026-12-22");
@@ -325,7 +420,12 @@ impl MysionApp {
             let user_text = chat.messages[..n].iter().rev().find(|m| m.user).map(|m| m.text.clone()).unwrap_or_default();
             (history, user_text)
         };
-        let system_extra = format!("{}\n{extra}", agent::context(memories, &user_text));
+        let voice_hint = if self.voice.is_some() {
+            "\nThe user is talking with you by voice and your reply will be read aloud: answer in a few short, natural spoken sentences. No markdown, lists, headings or code blocks."
+        } else {
+            ""
+        };
+        let system_extra = format!("{}\n{extra}{voice_hint}", agent::context(memories, &user_text));
         self.reveal_chat = Some(id);
         self.shown = 0.0;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -459,6 +559,7 @@ impl MysionApp {
             }
             text.push_str(&n);
         }
+        self.voice_reply_ready(&text);
         let mut want_title = None;
         if let Some(c) = self.chat_mut(id) {
             c.updated = store::now();
@@ -581,6 +682,10 @@ impl MysionApp {
                 Event::Error(e) => {
                     self.streaming = None;
                     self.reveal_chat = None;
+                    if let Some(v) = self.voice.as_mut() {
+                        v.phase = VoicePhase::Problem;
+                        v.note = e.clone();
+                    }
                     if let Some(m) = self.chat_mut(id).and_then(|c| c.messages.last_mut()) {
                         if m.text.is_empty() {
                             m.text = e;
@@ -608,6 +713,17 @@ impl MysionApp {
         self.last_poll = Instant::now();
         ctx.request_repaint_after(Duration::from_millis(250));
 
+        if let Some(g) = self.gallery.as_mut() {
+            if g.items.is_none() {
+                if let Some(items) = platform::take_gallery() {
+                    g.items = Some(items);
+                } else if platform::gallery_error().is_some() {
+                    // Access refused: Android opened the system photo picker instead.
+                    self.gallery = None;
+                    self.poll_until = Some(Instant::now() + Duration::from_secs(300));
+                }
+            }
+        }
         if self.screen == Screen::Chat {
             let picked = platform::take_inbox();
             if !picked.is_empty() {
@@ -730,11 +846,21 @@ impl eframe::App for MysionApp {
         if self.plus_open {
             self.plus_menu(&ctx, &c);
         }
+        if self.text_menu.is_some() {
+            self.text_menu_view(&ctx, &c);
+        }
         if self.settings_open {
             self.settings_window(&ctx, &c);
         }
         if self.memory_open {
             self.memory_window(&ctx, &c);
+        }
+        if self.gallery.is_some() {
+            self.gallery_view(&ctx, &c);
+        }
+        if self.voice.is_some() {
+            self.voice_tick(&ctx);
+            self.voice_view(&ctx, &c);
         }
         self.toast_view(&ctx, &c);
     }
@@ -1150,9 +1276,37 @@ impl MysionApp {
         let input_id = Id::unique("chat_input");
         let mut submit = false;
         let limit_hit = self.data.limit_reached();
+        self.input_id = input_id;
         let focused = ui.memory(|m| m.has_focus(input_id));
+        let before = self.input.clone();
         if let Some(i) = self.ime.sync(&mut self.input, focused, ime::Kind::Chat) {
             ime::put_caret(&ctx, input_id, i);
+            // A big paste through the keyboard: keep it out of the box, attach it as a file.
+            if self.input.chars().count() > before.chars().count() + LONG_PASTE_CHARS {
+                let (inserted, rest) = split_insert(&before, &self.input);
+                if is_long(&inserted) {
+                    self.input = rest;
+                    let n = self.input.chars().count();
+                    self.ime.push(&self.input, n, n);
+                    ime::put_caret(&ctx, input_id, n);
+                    self.attach_text(inserted);
+                }
+            }
+        }
+        // Long text pasted on desktop becomes a .txt attachment too.
+        let pasted: Vec<String> = ui.input_mut(|i| {
+            let mut out = Vec::new();
+            i.events.retain(|e| match e {
+                egui::Event::Paste(t) if is_long(t) => {
+                    out.push(t.clone());
+                    false
+                }
+                _ => true,
+            });
+            out
+        });
+        for t in pasted {
+            self.attach_text(t);
         }
 
         // Desktop: Enter sends, Shift+Enter inserts a newline. On touch devices Enter is a newline.
@@ -1169,6 +1323,7 @@ impl MysionApp {
         let mut leave_mode = false;
         let mut toggle_plus = false;
         let mut stop = false;
+        let mut voice_click = false;
 
         ui.vertical_centered(|ui| {
             ui.set_max_width(width);
@@ -1240,6 +1395,10 @@ impl MysionApp {
                     if edit.inner.has_focus() {
                         ctx.request_repaint_after(Duration::from_millis(33));
                     }
+                    // Long press (or right click) on the box: Cut / Copy / Paste / Select all.
+                    if edit.inner.long_touched() || edit.inner.secondary_clicked() {
+                        self.text_menu = ctx.input(|i| i.pointer.interact_pos()).or(Some(edit.inner.rect.center()));
+                    }
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         // "+" on the left: attach files, create images, memory.
@@ -1282,6 +1441,20 @@ impl MysionApp {
                                     submit = true;
                                 }
                             }
+                            // Microphone: talk to Mysion.
+                            let (mrect, mresp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+                            let mp = ui.painter();
+                            if mresp.hovered() {
+                                mp.circle_filled(mrect.center(), 18.0, c.surface2);
+                            }
+                            let ink = c.strong;
+                            let m = mrect.center();
+                            mp.rect_stroke(Rect::from_center_size(m + vec2(0.0, -3.0), vec2(8.0, 13.0)), CornerRadius::same(4), Stroke::new(1.8, ink), egui::StrokeKind::Middle);
+                            mp.add(Shape::line(vec![m + vec2(-7.0, 1.0), m + vec2(-6.0, 5.0), m + vec2(0.0, 8.0), m + vec2(6.0, 5.0), m + vec2(7.0, 1.0)], Stroke::new(1.8, ink)));
+                            mp.line_segment([m + vec2(0.0, 8.0), m + vec2(0.0, 12.0)], Stroke::new(1.8, ink));
+                            if mresp.clicked() {
+                                voice_click = true;
+                            }
                             #[cfg(not(target_os = "android"))]
                             ui.label(RichText::new("Enter to send · Shift+Enter for new line").size(12.0).color(c.muted));
                         });
@@ -1300,6 +1473,9 @@ impl MysionApp {
         }
         if stop {
             self.stop();
+        }
+        if voice_click {
+            self.start_voice(&ctx);
         }
         if submit && !busy {
             let text = std::mem::take(&mut self.input);
@@ -1451,12 +1627,32 @@ impl MysionApp {
                 .shadow(egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(90) })
                 .show(ui, |ui| {
                     ui.set_width(270.0);
-                    if menu_row(ui, "Photos, videos & files", "Mysion can read, describe and edit them", c).clicked() {
+                    if menu_row(ui, "Files", "Documents, PDFs, anything", c).clicked() {
                         if cfg!(target_os = "android") {
                             platform::pick_files();
                             self.poll_until = Some(Instant::now() + Duration::from_secs(300));
                         } else {
                             self.toast("Drag files onto the window to attach them");
+                        }
+                        close = true;
+                    }
+                    if menu_row(ui, "Photos", "Pictures and videos from your gallery", c).clicked() {
+                        if cfg!(target_os = "android") {
+                            if platform::open_gallery() {
+                                self.gallery = Some(Gallery { items: None, selected: Vec::new() });
+                            }
+                            self.poll_until = Some(Instant::now() + Duration::from_secs(300));
+                        } else {
+                            self.toast("Drag pictures onto the window to attach them");
+                        }
+                        close = true;
+                    }
+                    if menu_row(ui, "Camera", "Take a photo", c).clicked() {
+                        if cfg!(target_os = "android") {
+                            platform::open_camera();
+                            self.poll_until = Some(Instant::now() + Duration::from_secs(300));
+                        } else {
+                            self.toast("The camera is only available on your phone");
                         }
                         close = true;
                     }
@@ -1819,4 +2015,466 @@ impl MysionApp {
         }
     }
 
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paste menu, gallery, voice chat
+// ---------------------------------------------------------------------------------------------
+
+impl MysionApp {
+    /// Turn long pasted text into a .txt attachment.
+    fn attach_text(&mut self, text: String) {
+        let path = media::media_dir().join(format!("att_{}_pasted.txt", store::new_id()));
+        if std::fs::write(&path, &text).is_ok() {
+            self.stage(Attachment {
+                kind: "doc".into(),
+                mime: "text/plain".into(),
+                path: path.to_string_lossy().to_string(),
+                name: "Pasted text.txt".into(),
+                ..Default::default()
+            });
+            self.toast("Long text attached as a file");
+        }
+    }
+
+    /// Replace the selection in the chat box with `text` and put the caret after it.
+    fn insert_text(&mut self, ctx: &egui::Context, text: &str) {
+        if is_long(text) {
+            self.attach_text(text.to_owned());
+            return;
+        }
+        let id = self.input_id;
+        let len = self.input.chars().count();
+        let (a, b) = ime::get_selection(ctx, id).map(|(a, b)| (a.min(len), b.min(len))).unwrap_or((len, len));
+        let byte = |s: &str, n: usize| s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len());
+        let (ba, bb) = (byte(&self.input, a), byte(&self.input, b));
+        self.input.replace_range(ba..bb, text);
+        let caret = a + text.chars().count();
+        self.ime.push(&self.input, caret, caret);
+        ime::put_caret(ctx, id, caret);
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    fn text_menu_view(&mut self, ctx: &egui::Context, c: &Colors) {
+        let Some(pos) = self.text_menu else { return };
+        let id = self.input_id;
+        let sel = ime::get_selection(ctx, id).filter(|(a, b)| a != b);
+        let screen = ctx.content_rect();
+        let (mut paste, mut all, mut cut, mut copy) = (false, false, false, false);
+        let area = Area::new(Id::new("text_menu"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(pos.x.clamp(screen.left() + 130.0, screen.right() - 130.0), (pos.y - 28.0).max(screen.top() + 60.0)))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(c.surface)
+                    .stroke(Stroke::new(1.0, c.border))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let item = |ui: &mut Ui, label: &str| {
+                                ui.add(Button::new(RichText::new(label).size(15.5).color(c.strong)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE).min_size(vec2(0.0, 36.0)))
+                                    .clicked()
+                            };
+                            if sel.is_some() {
+                                cut = item(ui, "Cut");
+                                copy = item(ui, "Copy");
+                            }
+                            paste = item(ui, "Paste");
+                            all = item(ui, "Select all");
+                        });
+                    });
+            });
+        let mut close = paste || all || cut || copy;
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !area.response.rect.contains(p) {
+                    close = true;
+                }
+            }
+        }
+        let selected_text = sel.map(|(a, b)| self.input.chars().skip(a).take(b - a).collect::<String>());
+        if paste {
+            match platform::clipboard_text() {
+                Some(t) => self.insert_text(ctx, &t),
+                None => {
+                    // Desktop: the clipboard arrives as a paste event on the next frame.
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+            }
+        }
+        if all {
+            let n = self.input.chars().count();
+            ime::put_selection(ctx, id, 0, n);
+            self.ime.push(&self.input, 0, n);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if let (true, Some(t), Some((a, b))) = (copy || cut, selected_text.as_ref(), sel) {
+            platform::copy_text(ctx, t);
+            if cut {
+                let byte = |s: &str, n: usize| s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len());
+                let (ba, bb) = (byte(&self.input, a), byte(&self.input, b));
+                self.input.replace_range(ba..bb, "");
+                self.ime.push(&self.input, a, a);
+                ime::put_caret(ctx, id, a);
+                ctx.memory_mut(|m| m.request_focus(id));
+            } else {
+                self.toast("Copied");
+            }
+        }
+        if close {
+            self.text_menu = None;
+        }
+    }
+
+    // ---- gallery ----
+
+    fn gallery_view(&mut self, ctx: &egui::Context, c: &Colors) {
+        let screen = ctx.content_rect();
+        let room = MAX_STAGED.saturating_sub(self.staged.len());
+        let mut close = false;
+        let mut add = false;
+        let mut toggle: Option<usize> = None;
+        let Some(g) = self.gallery.as_ref() else { return };
+        Area::new(Id::new("gallery")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            let _ = ui.allocate_rect(screen, Sense::click_and_drag());
+            ui.painter().rect_filled(screen, 0.0, c.bg);
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(screen.shrink2(vec2(0.0, 0.0))));
+            let ui = &mut inner;
+            ui.add_space(TOP_INSET as f32 + 4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.label(RichText::new("Photos").size(22.0).strong().color(c.strong));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    if ui.add(Button::new(RichText::new("Close").size(16.0).color(c.accent)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let footer = 78.0;
+            let list_h = screen.height() - ui.cursor().top() - footer;
+            match &g.items {
+                None => {
+                    ui.add_space(60.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Spinner::new().size(28.0).color(c.accent));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Loading your photos...").color(c.muted));
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Some(items) if items.is_empty() => {
+                    ui.add_space(60.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new("No photos found.").color(c.muted)));
+                }
+                Some(items) => {
+                    let gap = 3.0;
+                    let cols = 3usize;
+                    let cell = ((screen.width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                    let rows = items.len().div_ceil(cols);
+                    ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show_rows(ui, cell + gap, rows, |ui, range| {
+                        ui.spacing_mut().item_spacing = vec2(gap, gap);
+                        for r in range {
+                            ui.horizontal(|ui| {
+                                for i in r * cols..((r + 1) * cols).min(items.len()) {
+                                    let it = &items[i];
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(cell, cell), Sense::click());
+                                    if !it.thumb.is_empty() && std::path::Path::new(&it.thumb).exists() {
+                                        ui.put(rect, egui::Image::new(format!("file://{}", it.thumb)).fit_to_exact_size(vec2(cell, cell)));
+                                    } else {
+                                        ui.painter().rect_filled(rect, 0.0, c.surface2);
+                                    }
+                                    let p = ui.painter();
+                                    if it.kind == "video" {
+                                        let m = rect.left_bottom() + vec2(20.0, -20.0);
+                                        p.circle_filled(m, 13.0, Color32::from_black_alpha(150));
+                                        p.add(Shape::convex_polygon(vec![m + vec2(-3.5, -6.0), m + vec2(-3.5, 6.0), m + vec2(6.0, 0.0)], Color32::WHITE, Stroke::NONE));
+                                    }
+                                    let pos = g.selected.iter().position(|&x| x == i);
+                                    if pos.is_some() {
+                                        p.rect_filled(rect, 0.0, c.accent.gamma_multiply(0.25));
+                                        p.rect_stroke(rect, 0.0, Stroke::new(3.0, c.accent), egui::StrokeKind::Inside);
+                                    }
+                                    let badge = rect.right_top() + vec2(-18.0, 18.0);
+                                    match pos {
+                                        Some(n) => {
+                                            p.circle_filled(badge, 12.0, c.accent);
+                                            p.text(badge, Align2::CENTER_CENTER, format!("{}", n + 1), egui::FontId::proportional(14.0), c.accent_ink);
+                                        }
+                                        None => {
+                                            p.circle_stroke(badge, 11.0, Stroke::new(2.0, Color32::from_white_alpha(200)));
+                                        }
+                                    }
+                                    if resp.clicked() {
+                                        toggle = Some(i);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            // Footer: add button
+            let n = g.selected.len();
+            let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - footer), screen.max);
+            ui.painter().rect_filled(bar, 0.0, c.bg);
+            ui.painter().line_segment([bar.left_top(), bar.right_top()], Stroke::new(1.0, c.border));
+            let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(16.0, 12.0))).layout(Layout::right_to_left(Align::Center)));
+            let label = if n == 0 { "Pick photos".to_owned() } else { format!("Add {n}") };
+            let btn = Button::new(RichText::new(label).size(16.5).strong().color(c.accent_ink))
+                .fill(if n == 0 { c.accent.gamma_multiply(0.35) } else { c.accent })
+                .corner_radius(CornerRadius::same(24))
+                .min_size(vec2(150.0, 48.0));
+            if bar_ui.add_enabled(n > 0, btn).clicked() {
+                add = true;
+            }
+            bar_ui.add_space(10.0);
+            bar_ui.label(RichText::new(format!("{} of {} more", n, room)).size(13.5).color(c.muted));
+        });
+        if let Some(i) = toggle {
+            if let Some(g) = self.gallery.as_mut() {
+                if let Some(p) = g.selected.iter().position(|&x| x == i) {
+                    g.selected.remove(p);
+                } else if g.selected.len() < room {
+                    g.selected.push(i);
+                } else {
+                    self.toast(format!("You can attach up to {MAX_STAGED} files at once"));
+                }
+            }
+        }
+        if add {
+            if let Some(g) = self.gallery.take() {
+                let uris: Vec<String> = g.items.as_ref().map(|items| g.selected.iter().filter_map(|&i| items.get(i)).map(|it| it.uri.clone()).collect()).unwrap_or_default();
+                platform::import_gallery(&uris);
+                self.poll_until = Some(Instant::now() + Duration::from_secs(120));
+                self.toast("Adding...");
+            }
+        } else if close {
+            self.gallery = None;
+        }
+    }
+
+    // ---- voice chat ----
+
+    fn start_voice(&mut self, ctx: &egui::Context) {
+        if !platform::voice_available() {
+            self.toast(if cfg!(target_os = "android") { "Voice chat isn't available on this phone" } else { "Voice chat works on your phone" });
+            return;
+        }
+        if self.data.limit_reached() {
+            self.toast("You've used all your messages for this month");
+            return;
+        }
+        self.mode = Mode::Chat;
+        self.plus_open = false;
+        platform::voice_start();
+        self.voice = Some(Voice { phase: VoicePhase::Listening, partial: String::new(), note: String::new() });
+        ctx.request_repaint();
+    }
+
+    /// Move the voice conversation along: hear -> send -> (reply) -> speak -> hear again.
+    fn voice_tick(&mut self, ctx: &egui::Context) {
+        enum Act {
+            None,
+            Send(String),
+            Problem(String),
+            Listen,
+        }
+        let Some(v) = self.voice.as_mut() else { return };
+        ctx.request_repaint_after(Duration::from_millis(33));
+        let act = match v.phase {
+            VoicePhase::Listening => {
+                let state = platform::voice_state();
+                v.partial = platform::voice_partial();
+                let done = platform::voice_take_final();
+                if !done.trim().is_empty() {
+                    Act::Send(done.trim().to_owned())
+                } else if state == "denied" {
+                    Act::Problem("Allow microphone access in your phone's settings to talk to Mysion.".into())
+                } else if state == "error" {
+                    let e = platform::voice_error();
+                    Act::Problem(if e.is_empty() { "I couldn't hear you. Try again.".into() } else { e })
+                } else {
+                    Act::None
+                }
+            }
+            VoicePhase::Speaking => {
+                if platform::voice_state() != "speaking" {
+                    Act::Listen
+                } else {
+                    Act::None
+                }
+            }
+            _ => Act::None,
+        };
+        match act {
+            Act::None => {}
+            Act::Problem(note) => {
+                v.phase = VoicePhase::Problem;
+                v.note = note;
+            }
+            Act::Listen => {
+                v.phase = VoicePhase::Listening;
+                v.partial.clear();
+                platform::voice_start();
+            }
+            Act::Send(text) => {
+                if self.data.limit_reached() {
+                    v.phase = VoicePhase::Problem;
+                    v.note = "You've used all your messages for this month.".into();
+                } else {
+                    v.phase = VoicePhase::Thinking;
+                    v.partial = text.clone();
+                    self.mode = Mode::Chat;
+                    self.send_with(ctx, &text, Vec::new());
+                    if self.streaming.is_none() {
+                        if let Some(v) = self.voice.as_mut() {
+                            v.phase = VoicePhase::Problem;
+                            v.note = "Something went wrong sending that. Try again.".into();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The assistant's reply is complete: read it out loud.
+    fn voice_reply_ready(&mut self, text: &str) {
+        let Some(v) = self.voice.as_mut() else { return };
+        if v.phase != VoicePhase::Thinking {
+            return;
+        }
+        let say = speech_text(text);
+        if say.is_empty() {
+            v.phase = VoicePhase::Listening;
+            platform::voice_start();
+        } else {
+            v.phase = VoicePhase::Speaking;
+            platform::voice_speak(&say);
+        }
+    }
+
+    fn voice_view(&mut self, ctx: &egui::Context, c: &Colors) {
+        let Some(v) = self.voice.as_ref() else { return };
+        let (phase, partial, note) = (v.phase, v.partial.clone(), v.note.clone());
+        let screen = ctx.content_rect();
+        let t = ctx.input(|i| i.time) as f32;
+        let level = ctx.animate_value_with_time(Id::new("voice_level"), if phase == VoicePhase::Listening { platform::voice_level() } else { 0.0 }, 0.08);
+        let (mut end, mut orb_tap, mut retry) = (false, false, false);
+        Area::new(Id::new("voice")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let _ = ui.allocate_rect(screen, Sense::click_and_drag());
+            let p = ui.painter().clone();
+            p.rect_filled(screen, 0.0, c.bg);
+            p.text(pos2(screen.center().x, screen.top() + TOP_INSET as f32 + 34.0), Align2::CENTER_CENTER, "Voice chat", egui::FontId::proportional(18.0), c.muted);
+
+            let center = pos2(screen.center().x, screen.top() + screen.height() * 0.38);
+            let base = 62.0;
+            let r = match phase {
+                VoicePhase::Listening => base + level * 38.0 + (t * 2.0).sin() * 2.0,
+                VoicePhase::Speaking => base + 10.0 + (t * 4.0).sin() * 8.0 + (t * 6.3).sin() * 4.0,
+                VoicePhase::Thinking => base + (t * 2.5).sin() * 4.0,
+                VoicePhase::Problem => base,
+            };
+            for (k, a) in [(2.1f32, 0.07f32), (1.65, 0.12), (1.3, 0.2)] {
+                p.circle_filled(center, r * k * 0.8, c.accent.gamma_multiply(a));
+            }
+            p.circle_filled(center, r, if phase == VoicePhase::Problem { c.muted } else { c.accent });
+            if phase == VoicePhase::Thinking {
+                for i in 0..3 {
+                    let a = t * 3.0 - i as f32 * 0.5;
+                    p.circle_filled(center + vec2(a.cos(), a.sin()) * (r * 0.5), 5.0, c.accent_ink);
+                }
+            }
+            let orb = Rect::from_center_size(center, vec2(r * 2.4, r * 2.4));
+            if ui.interact(orb, Id::new("voice_orb"), Sense::click()).clicked() {
+                orb_tap = true;
+            }
+
+            let (title, sub) = match phase {
+                VoicePhase::Listening => ("Listening...", if partial.is_empty() { "Just start talking".to_owned() } else { partial.clone() }),
+                VoicePhase::Thinking => ("Thinking...", partial.clone()),
+                VoicePhase::Speaking => ("Speaking", "Tap the circle to interrupt".to_owned()),
+                VoicePhase::Problem => ("Voice chat stopped", note.clone()),
+            };
+            let ty = center.y + r * 2.0 + 24.0;
+            p.text(pos2(screen.center().x, ty), Align2::CENTER_CENTER, title, egui::FontId::proportional(24.0), c.strong);
+            let galley = p.layout(sub, egui::FontId::proportional(16.0), c.muted, screen.width() - 56.0);
+            p.galley(pos2(screen.center().x - galley.size().x / 2.0, ty + 24.0), galley, c.muted);
+
+            // End button (and Try again after a problem)
+            let by = screen.bottom() - 70.0 - 10.0;
+            let end_c = pos2(screen.center().x, by);
+            let r_end = Rect::from_center_size(end_c, vec2(64.0, 64.0));
+            let resp = ui.interact(r_end, Id::new("voice_end"), Sense::click());
+            p.circle_filled(end_c, 31.0, c.danger);
+            let s = Stroke::new(3.0, Color32::WHITE);
+            p.line_segment([end_c + vec2(-9.0, -9.0), end_c + vec2(9.0, 9.0)], s);
+            p.line_segment([end_c + vec2(-9.0, 9.0), end_c + vec2(9.0, -9.0)], s);
+            if resp.clicked() {
+                end = true;
+            }
+            p.text(end_c + vec2(0.0, 46.0), Align2::CENTER_CENTER, "End", egui::FontId::proportional(13.5), c.muted);
+            if phase == VoicePhase::Problem {
+                let rr = Rect::from_center_size(pos2(screen.center().x, by - 96.0), vec2(180.0, 48.0));
+                let resp = ui.interact(rr, Id::new("voice_retry"), Sense::click());
+                p.rect_filled(rr, CornerRadius::same(24), c.accent);
+                p.text(rr.center(), Align2::CENTER_CENTER, "Try again", egui::FontId::proportional(16.5), c.accent_ink);
+                if resp.clicked() {
+                    retry = true;
+                }
+            }
+        });
+        if end {
+            platform::voice_stop();
+            self.voice = None;
+        } else if retry {
+            platform::voice_start();
+            self.voice = Some(Voice { phase: VoicePhase::Listening, partial: String::new(), note: String::new() });
+        } else if orb_tap && phase == VoicePhase::Speaking {
+            platform::voice_stop_speaking();
+            platform::voice_start();
+            self.voice = Some(Voice { phase: VoicePhase::Listening, partial: String::new(), note: String::new() });
+        }
+    }
+}
+
+#[cfg(test)]
+mod voice_paste_tests {
+    use super::*;
+
+    #[test]
+    fn long_text_detected() {
+        assert!(!is_long("hello"));
+        assert!(is_long(&"a".repeat(2001)));
+        assert!(is_long(&"x\n".repeat(40)));
+    }
+
+    #[test]
+    fn split_insert_finds_pasted_middle() {
+        let (ins, rest) = split_insert("ab", "aXYZb");
+        assert_eq!(ins, "XYZ");
+        assert_eq!(rest, "ab");
+        let (ins, rest) = split_insert("", "hello");
+        assert_eq!(ins, "hello");
+        assert_eq!(rest, "");
+        let (ins, _) = split_insert("same", "same");
+        assert_eq!(ins, "");
+    }
+
+    #[test]
+    fn speech_text_strips_markdown_and_code() {
+        let t = speech_text("# Title\nSee [docs](https://x.y) now.\n```rust\nfn main(){}\n```\n- **bold** item");
+        assert!(!t.contains("fn main"));
+        assert!(!t.contains("http"));
+        assert!(!t.contains('*'));
+        assert!(t.contains("docs"));
+    }
 }

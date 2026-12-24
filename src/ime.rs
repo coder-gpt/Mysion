@@ -64,6 +64,20 @@ pub struct Bridge {
 impl Bridge {
     /// Call once per frame before drawing the text box.
     #[cfg(target_os = "android")]
+    /// Give the keyboard this text with the selection `start..end` (in characters).
+    pub fn push(&mut self, buf: &str, start: usize, end: usize) {
+        self.active = true;
+        self.last = buf.to_owned();
+        let Some(app) = APP.get() else { return };
+        let units = |n: usize| buf.chars().take(n).map(|c| c.len_utf16()).sum::<usize>();
+        app.set_text_input_state(TextInputState {
+            text: buf.to_owned(),
+            selection: TextSpan { start: units(start), end: units(end) },
+            compose_region: None,
+        });
+    }
+
+    #[cfg(target_os = "android")]
     pub fn sync(&mut self, buf: &mut String, focused: bool, kind: Kind) -> Option<usize> {
         let app = APP.get()?;
         if !focused {
@@ -111,6 +125,12 @@ impl Bridge {
     }
 
     #[cfg(not(target_os = "android"))]
+    /// Give the keyboard this text with the selection `start..end` (in characters).
+    pub fn push(&mut self, _buf: &str, _start: usize, _end: usize) {
+        self.active = true;
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn sync(&mut self, _buf: &mut String, _focused: bool, _kind: Kind) -> Option<usize> {
         let _ = &self.active;
         None
@@ -123,4 +143,19 @@ pub fn put_caret(ctx: &eframe::egui::Context, id: eframe::egui::Id, index: usize
     let mut state = eframe::egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(index))));
     state.store(ctx, id);
+}
+
+/// Select `start..end` (characters) in the field with this id.
+pub fn put_selection(ctx: &eframe::egui::Context, id: eframe::egui::Id, start: usize, end: usize) {
+    use eframe::egui::text::{CCursor, CCursorRange};
+    let mut state = eframe::egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(start), CCursor::new(end))));
+    state.store(ctx, id);
+}
+
+/// The current selection (start <= end, in characters); start == end is just a caret.
+pub fn get_selection(ctx: &eframe::egui::Context, id: eframe::egui::Id) -> Option<(usize, usize)> {
+    let r = eframe::egui::TextEdit::load_state(ctx, id)?.cursor.char_range()?;
+    let (a, b) = (r.primary.index, r.secondary.index);
+    Some((a.min(b).into(), a.max(b).into()))
 }

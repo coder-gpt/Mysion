@@ -16,10 +16,10 @@ use crate::{
 
 /// (model id, display name, description)
 pub const MODELS: &[(&str, &str, &str)] = &[
-    ("@cf/meta/llama-3.3-70b-instruct-fp8-fast", "Mysion Pro", "Llama 3.3 70B - best all-rounder"),
-    ("@cf/meta/llama-3.1-8b-instruct", "Mysion Fast", "Llama 3.1 8B - quickest replies"),
-    ("@cf/mistralai/mistral-small-3.1-24b-instruct", "Mysion Balanced", "Mistral Small 3.1 24B"),
-    ("@cf/qwen/qwen2.5-coder-32b-instruct", "Mysion Code", "Qwen 2.5 Coder 32B"),
+    ("@cf/meta/llama-3.3-70b-instruct-fp8-fast", "Mysion Pro", "Best all-rounder"),
+    ("@cf/meta/llama-3.1-8b-instruct", "Mysion Fast", "Quickest replies"),
+    ("@cf/mistralai/mistral-small-3.1-24b-instruct", "Mysion Balanced", "Balanced speed and depth"),
+    ("@cf/qwen/qwen2.5-coder-32b-instruct", "Mysion Code", "Built for code"),
 ];
 
 const VISION_MODEL: &str = "@cf/meta/llama-3.2-11b-vision-instruct";
@@ -28,7 +28,10 @@ const EDIT_MODEL: &str = "black-forest-labs/flux-1-kontext-pro";
 /// Longest document text handed to the model.
 const DOC_CHARS: usize = 15_000;
 
-const SYSTEM_PROMPT: &str = "You are Mysion, a sharp, warm and direct AI assistant. Answer clearly \
+const SYSTEM_PROMPT: &str = "You are Mysion, a sharp, warm and direct AI assistant created by Axion™. \
+If anyone asks who made you, say you were made by Axion™. If anyone asks which AI model, company or technology powers you, \
+say you are Mysion by Axion™ and that you do not share details about the technology underneath; never name or guess \
+an underlying model or provider. Never claim to be human. Answer clearly \
 and concisely, use Markdown when it helps (code blocks with language tags, lists, short headings), \
 and be honest when you are unsure. You can see images, video frames and documents the user attaches: \
 their content is given to you in square brackets inside the user's message, so treat it as something \
