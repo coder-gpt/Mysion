@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mysion - AI chat for Android</title>
+<meta name="description" content="Mysion is a fast AI chat app for Android built in Rust. Chat, attach files, create images and let it remember you.">
+<link rel="stylesheet" href="style.css">
+</head><body><div class="wrap">
+<header class="top"><a class="brand" href="./"><span class="mark"></span>Mysion</a><nav><a href="docs.html">Docs</a><a href="https://github.com/coder-gpt/Mysion">GitHub</a></nav></header>
+<section class="hero">
+<h1>Chat, create<br>and remember.</h1>
+<p>A fast AI assistant for Android, built in Rust. Attach photos and files, generate images, and let Mysion remember what matters to you.</p>
+<a class="btn" id="dl" href="assets/mysion-universal-arm.apk">Download for Android</a><a class="btn alt" href="docs.html">Read the docs</a>
+<div class="meta">Latest version <b id="ver">...</b> &middot; Android 8.0 or newer &middot; arm64 + arm32</div>
+</section>
+<div class="grid">
+<div class="card"><h3>Reads your files</h3><p>Photos, videos (as sampled frames), PDFs, Word files, text and code.</p></div>
+<div class="card"><h3>Creates images</h3><p>Describe a picture, or attach one and ask for edits.</p></div>
+<div class="card"><h3>Has a memory</h3><p>Saves useful facts about you on its own, recalls them later, and you can delete any of them.</p></div>
+<div class="card"><h3>Updates itself</h3><p>Opens, checks this site, and offers the newest version in one tap.</p></div>
+<div class="card"><h3>Code you can copy</h3><p>Every code block has a Copy button.</p></div>
+<div class="card"><h3>Private by design</h3><p>Chats, memories and accounts stay on your phone.</p></div>
+</div>
+<h2>Install</h2>
+<ol>
+<li>Tap <b>Download for Android</b> and open the file.</li>
+<li>If Android asks, allow your browser to <b>install unknown apps</b>.</li>
+<li>Open Mysion, create an account (we email you a code), or continue as a guest.</li>
+</ol>
+<p class="note">After the first install Mysion updates itself: when a new version is published, a bar appears at the top of the app with an <b>Update</b> button.</p>
+<footer>Mysion &middot; <a href="docs.html">Docs</a> &middot; <a href="privacy.html">Privacy</a> &middot; <a href="https://github.com/coder-gpt/Mysion">Source</a></footer>
+</div>
+<script>
+fetch('version/android',{cache:'no-store'}).then(r=>r.ok?r.text():'').then(t=>{t=t.trim();if(t&&t.length<32)document.getElementById('ver').textContent=t}).catch(()=>{});
+</script>
+</body></html>
