@@ -1027,6 +1027,25 @@ impl MysionApp {
             self.new_chat();
         }
 
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let bw = (ui.available_width() - 16.0) / 3.0;
+            let mk = |t: &str| Button::new(RichText::new(t).color(c.strong)).fill(c.surface).stroke(Stroke::new(1.0, c.border)).min_size(vec2(bw, 38.0));
+            if ui.add(mk("Settings")).clicked() {
+                self.settings_open = true;
+                self.drawer = false;
+            }
+            if ui.add(mk("Memory")).clicked() {
+                self.memory_open = true;
+                self.drawer = false;
+            }
+            let light = self.data.settings.light;
+            if ui.add(mk(if light { "Light" } else { "Dark" })).clicked() {
+                self.data.settings.light = !light;
+                self.persist();
+            }
+        });
+        ui.add_space(4.0);
         ui.add(
             TextEdit::singleline(&mut self.search)
                 .hint_text("Search chats")
@@ -1045,7 +1064,7 @@ impl MysionApp {
             .collect();
         rows.sort_by(|a, b| b.2.cmp(&a.2));
 
-        let footer_h = 52.0;
+        let footer_h = 8.0;
         let list_h = (ui.available_height() - footer_h).max(60.0);
         let mut open: Option<u64> = None;
         let mut delete: Option<u64> = None;
@@ -1091,23 +1110,6 @@ impl MysionApp {
             self.persist();
         }
 
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Memory").clicked() {
-                self.memory_open = true;
-                self.drawer = false;
-            }
-            if ui.button("Settings").clicked() {
-                self.draft = self.data.settings.clone();
-                self.settings_open = true;
-                self.drawer = false;
-            }
-            let light = self.data.settings.light;
-            if ui.button(if light { "Light" } else { "Dark" }).clicked() {
-                self.data.settings.light = !light;
-                self.persist();
-            }
-        });
     }
 
     fn drawer_overlay(&mut self, ctx: &egui::Context, c: &Colors) {
