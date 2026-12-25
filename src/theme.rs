@@ -17,7 +17,25 @@ pub struct Colors {
     pub danger: Color32,
 }
 
-pub fn colors(light: bool) -> Colors {
+/// Accent choices: (name, dark-theme colour, light-theme colour).
+pub const ACCENTS: &[(&str, [u8; 3], [u8; 3])] = &[
+    ("Coral", [0xd9, 0x77, 0x57], [0xc6, 0x61, 0x3f]),
+    ("Ocean", [0x5b, 0x9b, 0xf0], [0x2f, 0x6f, 0xd6]),
+    ("Forest", [0x5f, 0xbf, 0x8a], [0x2c, 0x8a, 0x58]),
+    ("Violet", [0xa7, 0x8b, 0xfa], [0x7c, 0x5c, 0xe0]),
+    ("Rose", [0xf0, 0x7a, 0xa6], [0xd0, 0x46, 0x7c]),
+];
+
+pub fn colors(light: bool, accent: u8) -> Colors {
+    let (_, dk, lt) = ACCENTS[(accent as usize).min(ACCENTS.len() - 1)];
+    let mut c = base_colors(light);
+    let a = if light { lt } else { dk };
+    c.accent = Color32::from_rgb(a[0], a[1], a[2]);
+    c.accent_ink = if light { Color32::WHITE } else { Color32::from_rgb(0x12, 0x0c, 0x08) };
+    c
+}
+
+fn base_colors(light: bool) -> Colors {
     if light {
         Colors {
             bg: Color32::from_rgb(0xfa, 0xf9, 0xf5),
@@ -51,8 +69,8 @@ pub fn colors(light: bool) -> Colors {
     }
 }
 
-pub fn apply(ctx: &egui::Context, light: bool) {
-    let c = colors(light);
+pub fn apply(ctx: &egui::Context, light: bool, accent: u8) {
+    let c = colors(light, accent);
     let mut v = if light { Visuals::light() } else { Visuals::dark() };
     v.panel_fill = c.bg;
     v.window_fill = c.surface;

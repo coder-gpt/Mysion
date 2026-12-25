@@ -72,6 +72,12 @@ struct Voice {
 }
 
 /// Pasted text longer than this becomes a .txt attachment instead of filling the chat box.
+/// Donations go straight to this charity's own page; Mysion never handles any money.
+const CHARITY_NAME: &str = "GiveDirectly";
+const CHARITY_URL: &str = "https://www.givedirectly.org/ways-to-give/";
+const SUPPORT_DAYS: u64 = 30;
+const TEXT_LIMIT: usize = 1500;
+
 const LONG_PASTE_CHARS: usize = 2000;
 const LONG_PASTE_LINES: usize = 30;
 
@@ -174,7 +180,7 @@ pub struct MysionApp {
     streaming: Option<Streaming>,
     tx: Sender<(u64, Event)>,
     rx: Receiver<(u64, Event)>,
-    applied_light: Option<bool>,
+    applied_light: Option<(bool, u8)>,
     scroll_to_bottom: bool,
     /// Chat whose newest reply is being typed out, and how many characters are visible so far.
     reveal_chat: Option<u64>,
@@ -204,6 +210,9 @@ pub struct MysionApp {
     text_menu: Option<egui::Pos2>,
     gallery: Option<Gallery>,
     voice: Option<Voice>,
+    support_open: bool,
+    ime_ci: ime::Bridge,
+    ime_about: ime::Bridge,
 }
 
 impl MysionApp {
@@ -254,9 +263,10 @@ impl MysionApp {
             text_menu: None,
             gallery: None,
             voice: None,
+            support_open: false,
+            ime_ci: ime::Bridge::default(),
+            ime_about: ime::Bridge::default(),
         };
-        // One-time wipe of all accounts, chats, memories and usage limits (this release starts fresh).
-        store::reset_once("2026-12-22");
         update::spawn_check(cc.egui_ctx.clone(), app.tx.clone());
         // Already signed in (or chose guest) on a previous launch: go straight to the chat.
         if let Some(acc) = store::load_account() {
@@ -272,7 +282,10 @@ impl MysionApp {
         self.account = account;
         let mut data = store::load();
         if !MODELS.iter().any(|m| m.0 == data.settings.model) {
-            data.settings.model = MODELS[0].0.to_owned();
+            data.settings.model = api::default_model().to_owned();
+        }
+        if api::is_paid(&data.settings.model) && !data.settings.is_supporter() {
+            data.settings.model = api::default_model().to_owned();
         }
         // A reply that was cut off by closing the app has no text; drop the empty placeholder.
         for chat in &mut data.chats {
@@ -309,7 +322,7 @@ impl MysionApp {
     }
 
     fn colors(&self) -> Colors {
-        theme::colors(self.data.settings.light)
+        theme::colors(self.data.settings.light, self.data.settings.accent)
     }
 
     fn chat_mut(&mut self, id: u64) -> Option<&mut Chat> {
@@ -409,6 +422,12 @@ impl MysionApp {
 
     /// Ask the model to answer the chat's last user message (the last message is the empty reply slot).
     fn start_stream(&mut self, ctx: &egui::Context, id: u64, extra: String) {
+        // A supporter unlock that ran out: go back to a free model.
+        if api::is_paid(&self.data.settings.model) && !self.data.settings.is_supporter() {
+            self.data.settings.model = api::default_model().to_owned();
+            self.persist();
+            self.toast("Supporter unlock ended, switched to a free model");
+        }
         let memories = &self.data.memories;
         let (history, user_text) = {
             let Some(chat) = self.data.chats.iter().find(|c| c.id == id) else { return };
@@ -425,7 +444,20 @@ impl MysionApp {
         } else {
             ""
         };
-        let system_extra = format!("{}\n{extra}{voice_hint}", agent::context(memories, &user_text));
+        let st = &self.data.settings;
+        let mut personal = String::new();
+        match st.reply_style.as_str() {
+            "concise" => personal.push_str("\nKeep replies short and to the point unless asked for detail."),
+            "detailed" => personal.push_str("\nGive thorough, well-explained answers with examples when useful."),
+            _ => {}
+        }
+        if !st.about_me.trim().is_empty() {
+            personal.push_str(&format!("\nAbout the user (their own words): {}", st.about_me.trim()));
+        }
+        if !st.custom_instructions.trim().is_empty() {
+            personal.push_str(&format!("\nThe user's custom instructions (follow them unless they conflict with safety): {}", st.custom_instructions.trim()));
+        }
+        let system_extra = format!("{}\n{extra}{voice_hint}{personal}", agent::context(memories, &user_text));
         self.reveal_chat = Some(id);
         self.shown = 0.0;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -782,9 +814,14 @@ impl eframe::App for MysionApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.applied_light != Some(self.data.settings.light) {
-            theme::apply(&ctx, self.data.settings.light);
-            self.applied_light = Some(self.data.settings.light);
+        let look = (self.data.settings.light, self.data.settings.accent);
+        if self.applied_light != Some(look) {
+            theme::apply(&ctx, look.0, look.1);
+            self.applied_light = Some(look);
+        }
+        let zoom = self.data.settings.scale();
+        if (ctx.zoom_factor() - zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
         }
         let c = self.colors();
 
@@ -850,7 +887,10 @@ impl eframe::App for MysionApp {
             self.text_menu_view(&ctx, &c);
         }
         if self.settings_open {
-            self.settings_window(&ctx, &c);
+            self.settings_page(&ctx, &c);
+        }
+        if self.support_open {
+            self.support_window(&ctx, &c);
         }
         if self.memory_open {
             self.memory_window(&ctx, &c);
@@ -948,12 +988,18 @@ impl MysionApp {
             }
             let model = api::model_name(&self.data.settings.model);
             ui.menu_button(RichText::new(model).strong().color(c.strong), |ui| {
+                let supporter = self.data.settings.is_supporter();
                 for (id, name, desc) in MODELS {
                     let selected = self.data.settings.model == *id;
-                    let label = format!("{name}  ·  {desc}");
+                    let locked = api::is_paid(id) && !supporter;
+                    let label = if locked { format!("{name}  ·  {desc}  ·  Supporter") } else { format!("{name}  ·  {desc}") };
                     if ui.selectable_label(selected, label).clicked() {
-                        self.data.settings.model = (*id).to_owned();
-                        self.persist();
+                        if locked {
+                            self.support_open = true;
+                        } else {
+                            self.data.settings.model = (*id).to_owned();
+                            self.persist();
+                        }
                         ui.close();
                     }
                 }
@@ -1486,14 +1532,250 @@ impl MysionApp {
         }
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context, c: &Colors) {
+    fn settings_page(&mut self, ctx: &egui::Context, c: &Colors) {
         let screen = ctx.content_rect();
-        let w = (screen.width() - 32.0).clamp(280.0, 460.0);
-        let mut open = true;
-        let mut save = false;
+        let before = serde_json::to_string(&self.data.settings).unwrap_or_default();
+        let mut close = false;
         let mut wipe = false;
         let mut out = false;
-        egui::Window::new(RichText::new("Settings").strong().size(18.0))
+        let mut clear_mem = false;
+        let mut open_support = false;
+        let mut open_memory = false;
+        let ime_h = self.ime_h;
+        Area::new(Id::new("settings_page")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            let _ = ui.allocate_rect(screen, Sense::click_and_drag());
+            ui.painter().rect_filled(screen, 0.0, c.bg);
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+            let ui = &mut inner;
+            ui.add_space(TOP_INSET as f32 + 4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(RichText::new("Settings").size(24.0).strong().color(c.strong));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    if ui.add(Button::new(RichText::new("Done").size(16.0).strong().color(c.accent)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let page_w = (screen.width() - 32.0).min(560.0);
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(page_w);
+                    ui.set_min_width(page_w);
+                    let card = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
+                        ui.add_space(14.0);
+                        ui.label(RichText::new(title.to_uppercase()).size(12.0).strong().color(c.muted));
+                        ui.add_space(6.0);
+                        Frame::new()
+                            .fill(c.surface)
+                            .stroke(Stroke::new(1.0, c.border))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(page_w - 30.0);
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| body(ui));
+                            });
+                    };
+                    let note = |ui: &mut Ui, t: &str| {
+                        ui.add(egui::Label::new(RichText::new(t).size(13.0).color(c.muted)).wrap());
+                    };
+
+                    // ---- account ----
+                    card(ui, "Account", &mut |ui| {
+                        let who = if self.account.guest { "Guest".to_owned() } else { self.account.display() };
+                        ui.label(RichText::new(who).size(17.0).strong().color(c.strong));
+                        if !self.account.guest {
+                            ui.label(RichText::new(self.account.email.clone()).size(13.5).color(c.muted));
+                        }
+                        ui.add_space(8.0);
+                        let used = self.data.used() as f32;
+                        ui.label(RichText::new(format!("Messages this month: {} / {}", self.data.used(), MONTHLY_LIMIT)).size(14.0));
+                        ui.add(egui::ProgressBar::new((used / MONTHLY_LIMIT as f32).clamp(0.0, 1.0)).desired_height(8.0).fill(c.accent));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("Images this month: {} / {}", self.data.images_used(), IMAGE_LIMIT)).size(14.0));
+                        ui.add(egui::ProgressBar::new((self.data.images_used() as f32 / IMAGE_LIMIT as f32).clamp(0.0, 1.0)).desired_height(8.0).fill(c.accent));
+                        ui.add_space(10.0);
+                        let label = if self.account.guest { "Sign in or create account" } else { "Sign out" };
+                        if ui.add(Button::new(label).min_size(vec2(ui.available_width(), 40.0))).clicked() {
+                            out = true;
+                        }
+                    });
+
+                    // ---- personalization ----
+                    card(ui, "Personalization", &mut |ui| {
+                        ui.label(RichText::new("Custom instructions").strong().color(c.strong));
+                        note(ui, "How should Mysion answer? Tone, format, language, rules to always follow.");
+                        ui.add_space(4.0);
+                        let ci_id = Id::new("set_ci");
+                        let f = ui.memory(|m| m.has_focus(ci_id));
+                        if let Some(i) = self.ime_ci.sync(&mut self.data.settings.custom_instructions, f, ime::Kind::Chat) {
+                            ime::put_caret(ctx, ci_id, i);
+                        }
+                        let r = ui.add(TextEdit::multiline(&mut self.data.settings.custom_instructions).id(ci_id).desired_rows(4).desired_width(f32::INFINITY).hint_text("e.g. Keep answers short. Explain like I'm a beginner.").margin(Margin::symmetric(10, 8)));
+                        if r.has_focus() {
+                            ctx.request_repaint_after(Duration::from_millis(33));
+                        }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("About you").strong().color(c.strong));
+                        note(ui, "Anything Mysion should know about you: your job, interests, what to call you.");
+                        ui.add_space(4.0);
+                        let ab_id = Id::new("set_about");
+                        let f = ui.memory(|m| m.has_focus(ab_id));
+                        if let Some(i) = self.ime_about.sync(&mut self.data.settings.about_me, f, ime::Kind::Chat) {
+                            ime::put_caret(ctx, ab_id, i);
+                        }
+                        let r = ui.add(TextEdit::multiline(&mut self.data.settings.about_me).id(ab_id).desired_rows(3).desired_width(f32::INFINITY).hint_text("e.g. I'm Sam, a student who loves Rust.").margin(Margin::symmetric(10, 8)));
+                        if r.has_focus() {
+                            ctx.request_repaint_after(Duration::from_millis(33));
+                        }
+                        for t in [&mut self.data.settings.custom_instructions, &mut self.data.settings.about_me] {
+                            if t.chars().count() > TEXT_LIMIT {
+                                *t = t.chars().take(TEXT_LIMIT).collect();
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Reply style").strong().color(c.strong));
+                        ui.horizontal(|ui| {
+                            for (key, label) in [("balanced", "Balanced"), ("concise", "Concise"), ("detailed", "Detailed")] {
+                                let cur = if self.data.settings.reply_style.is_empty() { "balanced" } else { self.data.settings.reply_style.as_str() };
+                                if ui.selectable_label(cur == key, label).clicked() {
+                                    self.data.settings.reply_style = key.to_owned();
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                        if ui.add(Button::new(format!("Memory ({} saved)", self.data.memories.len())).min_size(vec2(ui.available_width(), 38.0))).clicked() {
+                            open_memory = true;
+                        }
+                    });
+
+                    // ---- appearance ----
+                    card(ui, "Appearance", &mut |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Theme");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.selectable_label(self.data.settings.light, "Light").clicked() {
+                                    self.data.settings.light = true;
+                                }
+                                if ui.selectable_label(!self.data.settings.light, "Dark").clicked() {
+                                    self.data.settings.light = false;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.label("Accent colour");
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for (i, (name, dk, lt)) in theme::ACCENTS.iter().enumerate() {
+                                let rgb = if self.data.settings.light { lt } else { dk };
+                                let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+                                ui.painter().circle_filled(rect.center(), 15.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                                if self.data.settings.accent as usize == i {
+                                    ui.painter().circle_stroke(rect.center(), 18.0, Stroke::new(2.5, c.strong));
+                                }
+                                if resp.on_hover_text(*name).clicked() {
+                                    self.data.settings.accent = i as u8;
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        let mut sc = self.data.settings.scale();
+                        ui.horizontal(|ui| {
+                            ui.label("Text size");
+                            ui.label(RichText::new(format!("{}%", (sc * 100.0).round())).color(c.muted));
+                        });
+                        if ui.add(egui::Slider::new(&mut sc, 0.85..=1.4).show_value(false)).changed() {
+                            self.data.settings.text_scale = (sc * 20.0).round() / 20.0;
+                        }
+                    });
+
+                    // ---- models ----
+                    card(ui, "Model", &mut |ui| {
+                        let supporter = self.data.settings.is_supporter();
+                        for (id, name, desc) in MODELS {
+                            let locked = api::is_paid(id) && !supporter;
+                            let sel = self.data.settings.model == *id;
+                            let label = if locked { format!("{name} - {desc} (Supporter)") } else { format!("{name} - {desc}") };
+                            if ui.add(egui::RadioButton::new(sel, label)).clicked() {
+                                if locked {
+                                    open_support = true;
+                                } else {
+                                    self.data.settings.model = (*id).to_owned();
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if supporter {
+                            let days = (self.data.settings.supporter_until.saturating_sub(store::now())) / 86_400 + 1;
+                            ui.label(RichText::new(format!("Supporter models unlocked - {days} day(s) left. Thank you!")).color(c.accent));
+                        } else {
+                            note(ui, &format!("Some models are for supporters. Unlock them by donating to {CHARITY_NAME}; the money goes to the charity, not to us."));
+                        }
+                        ui.add_space(6.0);
+                        if ui.add(Button::new(if supporter { "Donate again" } else { "Unlock supporter models" }).min_size(vec2(ui.available_width(), 38.0))).clicked() {
+                            open_support = true;
+                        }
+                    });
+
+                    // ---- data ----
+                    card(ui, "Data", &mut |ui| {
+                        note(ui, "Chats and memories are stored on this phone and are kept when you update the app.");
+                        ui.add_space(8.0);
+                        if ui.add(Button::new(RichText::new("Delete all chats").color(c.danger)).min_size(vec2(ui.available_width(), 38.0))).clicked() {
+                            wipe = true;
+                        }
+                        ui.add_space(4.0);
+                        if ui.add(Button::new(RichText::new("Clear all memories").color(c.danger)).min_size(vec2(ui.available_width(), 38.0))).clicked() {
+                            clear_mem = true;
+                        }
+                    });
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(format!("Mysion by Axion™ · version {}", update::current())).size(12.5).color(c.muted));
+                    ui.add_space(30.0 + ime_h);
+                });
+            });
+        });
+        if serde_json::to_string(&self.data.settings).unwrap_or_default() != before {
+            self.persist();
+        }
+        if wipe {
+            self.stop();
+            self.data.chats.clear();
+            self.current = None;
+            self.persist();
+            self.toast("All chats deleted");
+        }
+        if clear_mem {
+            self.data.memories.clear();
+            self.persist();
+            self.toast("Memories cleared");
+        }
+        if open_support {
+            self.support_open = true;
+        }
+        if open_memory {
+            self.memory_open = true;
+        }
+        if close {
+            self.settings_open = false;
+        }
+        if out {
+            self.settings_open = false;
+            self.sign_out();
+        }
+    }
+
+    fn support_window(&mut self, ctx: &egui::Context, c: &Colors) {
+        let screen = ctx.content_rect();
+        let w = (screen.width() - 32.0).clamp(280.0, 440.0);
+        let mut open = true;
+        let mut donate = false;
+        let mut done = false;
+        egui::Window::new(RichText::new("Supporter models").strong().size(18.0))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1501,50 +1783,33 @@ impl MysionApp {
             .fixed_size([w, 0.0])
             .frame(Frame::window(&ctx.global_style()).corner_radius(CornerRadius::same(20)).inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
-                let who = if self.account.guest { "Guest".to_owned() } else { format!("{} ({})", self.account.display(), self.account.email) };
-                ui.label(RichText::new(who).strong().color(c.strong));
-                ui.add_space(4.0);
-                ui.label(format!("Messages this month: {} / {}", self.data.used(), MONTHLY_LIMIT));
-                ui.label(RichText::new(format!("Version {}", update::current())).size(12.5).color(c.muted));
-                ui.label(format!("Images this month: {} / {}", self.data.images_used(), IMAGE_LIMIT));
-                ui.add_space(4.0);
-                ui.label("Model");
-                for (id, name, desc) in MODELS {
-                    ui.radio_value(&mut self.draft.model, (*id).to_owned(), format!("{name} - {desc}"));
+                ui.add(egui::Label::new(RichText::new(format!(
+                    "Mysion Pro and Mysion Code are for supporters. To unlock them, make a donation to {CHARITY_NAME}. The donation goes directly to the charity through its own website; Mysion never sees or handles your payment."
+                )).size(14.5)).wrap());
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(format!(
+                    "After you donate, come back and tap \"I've donated\" to unlock the models for {SUPPORT_DAYS} days. This works on trust: Mysion can't check donations."
+                )).size(13.0).color(c.muted)).wrap());
+                ui.add_space(12.0);
+                let b = Button::new(RichText::new(format!("Donate to {CHARITY_NAME}")).strong().color(c.accent_ink)).fill(c.accent).corner_radius(CornerRadius::same(24)).min_size(vec2(w - 32.0, 46.0));
+                if ui.add(b).clicked() {
+                    donate = true;
                 }
                 ui.add_space(6.0);
-                ui.checkbox(&mut self.draft.light, "Light theme");
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let b = Button::new(RichText::new("Save").strong().color(c.accent_ink)).fill(c.accent).min_size(vec2(96.0, 40.0));
-                    if ui.add(b).clicked() {
-                        save = true;
-                    }
-                    if ui.add(Button::new(RichText::new("Delete all chats").color(c.danger))).clicked() {
-                        wipe = true;
-                    }
-                });
-                ui.add_space(6.0);
-                let label = if self.account.guest { "Sign in or create account" } else { "Sign out" };
-                if ui.add(Button::new(label).min_size(vec2(w - 32.0, 38.0))).clicked() {
-                    out = true;
+                if ui.add(Button::new("I've donated").corner_radius(CornerRadius::same(24)).min_size(vec2(w - 32.0, 42.0))).clicked() {
+                    done = true;
                 }
             });
-        if save {
-            self.data.settings = self.draft.clone();
+        if donate {
+            platform::open_url(CHARITY_URL);
+        }
+        if done {
+            self.data.settings.supporter_until = store::now() + SUPPORT_DAYS * 86_400;
             self.persist();
+            self.toast("Thank you! Supporter models unlocked");
             open = false;
         }
-        if wipe {
-            self.stop();
-            self.data.chats.clear();
-            self.current = None;
-            self.persist();
-        }
-        self.settings_open = open;
-        if out {
-            self.sign_out();
-        }
+        self.support_open = open;
     }
 }
 

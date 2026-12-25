@@ -243,3 +243,8 @@ pub fn voice_error() -> String {
 pub fn voice_level() -> f32 {
     with_activity(|env, a| env.call_method(a, "getVoiceLevel", "()F", &[])?.f()).unwrap_or(0.0).clamp(0.0, 1.0)
 }
+
+/// Open a web page in the phone's browser.
+pub fn open_url(url: &str) {
+    call_void_str("openUrl", url);
+}

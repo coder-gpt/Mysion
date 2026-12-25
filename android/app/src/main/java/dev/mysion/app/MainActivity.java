@@ -116,6 +116,17 @@ public class MainActivity extends GameActivity {
         return BuildConfig.STORE;
     }
 
+    public void openUrl(String url) {
+        runOnUiThread(() -> {
+            try {
+                if (url != null && url.startsWith("https://")) {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
     public void copyText(String text) {
         runOnUiThread(() -> {
             android.content.ClipboardManager cm =

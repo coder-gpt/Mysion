@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="file" path="."/>
+        <exclude domain="file" path="updates/"/>
+        <exclude domain="file" path="gallery/"/>
+        <exclude domain="file" path="camera/"/>
+        <exclude domain="file" path="inbox/"/>
+    </cloud-backup>
+    <device-transfer>
+        <include domain="file" path="."/>
+        <exclude domain="file" path="updates/"/>
+    </device-transfer>
+</data-extraction-rules>

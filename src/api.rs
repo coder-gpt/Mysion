@@ -22,6 +22,16 @@ pub const MODELS: &[(&str, &str, &str)] = &[
     ("@cf/qwen/qwen2.5-coder-32b-instruct", "Mysion Code", "Built for code"),
 ];
 
+/// Models that need a (honor-system) donation to unlock.
+pub fn is_paid(id: &str) -> bool {
+    id == MODELS[0].0 || id == MODELS[3].0
+}
+
+/// The model new users start on: the first one that is free.
+pub fn default_model() -> &'static str {
+    MODELS.iter().find(|m| !is_paid(m.0)).map(|m| m.0).unwrap_or(MODELS[0].0)
+}
+
 const VISION_MODEL: &str = "@cf/meta/llama-3.2-11b-vision-instruct";
 const IMAGE_MODEL: &str = "@cf/black-forest-labs/flux-1-schnell";
 const EDIT_MODEL: &str = "black-forest-labs/flux-1-kontext-pro";
@@ -671,5 +681,14 @@ mod tests {
         let att = make_media(&Job::Image("a cat".into())).unwrap();
         assert!(att.generated && att.kind == "image" && std::path::Path::new(&att.path).exists());
         assert_eq!(att.desc, "a cat");
+    }
+}
+#[cfg(test)]
+mod paid_tests {
+    use super::*;
+    #[test]
+    fn default_model_is_free() {
+        assert!(!is_paid(default_model()));
+        assert!(is_paid(MODELS[0].0));
     }
 }

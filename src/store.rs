@@ -32,30 +32,6 @@ pub fn dir() -> PathBuf {
     dir
 }
 
-/// One-time wipe of everything stored on the device (accounts, chats, memories, usage limits,
-/// media). Runs once per `tag`; later launches leave the data alone.
-pub fn reset_once(tag: &str) {
-    let d = dir();
-    let marker = d.join(format!(".reset_{tag}"));
-    if marker.exists() {
-        return;
-    }
-    if let Ok(rd) = std::fs::read_dir(&d) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if e.file_name().to_string_lossy().starts_with(".reset_") {
-                continue;
-            }
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
-    let _ = std::fs::write(marker, "done");
-}
-
 /// A process-unique id (time-based, so ids stay unique across launches).
 pub fn new_id() -> u64 {
     let t = std::time::SystemTime::now()
@@ -153,6 +129,27 @@ fn file() -> PathBuf {
 pub struct Settings {
     pub model: String,
     pub light: bool,
+    /// Standing instructions sent with every chat ("always answer briefly", ...).
+    pub custom_instructions: String,
+    /// What the user wants Mysion to know about them.
+    pub about_me: String,
+    /// "balanced", "concise" or "detailed".
+    pub reply_style: String,
+    /// Accent colour index (see `theme::ACCENTS`).
+    pub accent: u8,
+    /// Text size multiplier; 0 means "not set" (1.0).
+    pub text_scale: f32,
+    /// Supporter models are unlocked until this unix time (honor system after a donation).
+    pub supporter_until: u64,
+}
+
+impl Settings {
+    pub fn scale(&self) -> f32 {
+        if self.text_scale < 0.7 { 1.0 } else { self.text_scale.min(1.6) }
+    }
+    pub fn is_supporter(&self) -> bool {
+        self.supporter_until > now()
+    }
 }
 
 /// A file attached by the user, or an image/video the AI generated.
@@ -231,18 +228,45 @@ pub struct Data {
     pub memories: Vec<Memory>,
 }
 
+/// Load this user's data. A damaged or unreadable file is never overwritten: it is set aside
+/// as `*.corrupt` and the last backup (`*.bak`) is tried, so an update can't silently wipe chats
+/// and memories.
 pub fn load() -> Data {
-    std::fs::read_to_string(file())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let f = file();
+    let bak = f.with_extension("json.bak");
+    let Ok(text) = std::fs::read_to_string(&f) else {
+        // No main file: maybe it was lost mid-write; fall back to the backup.
+        return std::fs::read_to_string(&bak).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    };
+    match serde_json::from_str(&text) {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("data file unreadable ({e}); keeping a copy and trying the backup");
+            let _ = std::fs::copy(&f, f.with_extension("json.corrupt"));
+            std::fs::read_to_string(&bak).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        }
+    }
 }
 
 pub fn save(data: &Data) {
-    if let Ok(s) = serde_json::to_string(data) {
-        if let Err(e) = std::fs::write(file(), s) {
-            log::warn!("could not save data: {e}");
-        }
+    let Ok(s) = serde_json::to_string(data) else { return };
+    let f = file();
+    // Keep a backup of the previous version (at most every 2 minutes).
+    let bak = f.with_extension("json.bak");
+    let stale = std::fs::metadata(&bak)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|e| e.as_secs() > 120)
+        .unwrap_or(true);
+    if stale && f.exists() {
+        let _ = std::fs::copy(&f, &bak);
+    }
+    // Write to a temp file, then rename, so a crash can't leave half a file.
+    let tmp = f.with_extension("json.tmp");
+    match std::fs::write(&tmp, s).and_then(|_| std::fs::rename(&tmp, &f)) {
+        Ok(()) => {}
+        Err(e) => log::warn!("could not save data: {e}"),
     }
 }
 
@@ -310,6 +334,34 @@ impl Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_data_file_is_not_lost() {
+        let tmp = std::env::temp_dir().join(format!("mysion_test_{}", new_id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _ = DIR.set(tmp);
+        set_user("test_corrupt");
+        let mut d = Data::default();
+        d.memories.push(Memory { id: 1, text: "likes tea".into(), created: 1 });
+        save(&d);
+        save(&d); // second save keeps a backup of the first
+        std::fs::write(file(), "{ not json").unwrap();
+        let back = load();
+        assert_eq!(back.memories.len(), 1);
+        assert!(file().with_extension("json.corrupt").exists());
+        set_user("");
+    }
+
+    #[test]
+    fn supporter_and_scale_defaults() {
+        let mut s = Settings::default();
+        assert!(!s.is_supporter());
+        assert_eq!(s.scale(), 1.0);
+        s.supporter_until = now() + 100;
+        assert!(s.is_supporter());
+        s.text_scale = 9.0;
+        assert_eq!(s.scale(), 1.6);
+    }
 
     #[test]
     fn month_index_is_sane() {
